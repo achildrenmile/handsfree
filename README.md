@@ -1,0 +1,87 @@
+# freisprechen
+
+Talk to one terminal window hands-free, for example to [Claude Code](https://claude.com/claude-code). No key to press: say the wake word, say your sentence, stop talking.
+
+> "Computer, how far is the build?"
+
+A pause of 1.5 seconds later the sentence stands in the window and is sent. Speech is recognised on your own computer by [whisper.cpp](https://github.com/ggml-org/whisper.cpp).
+
+*Freisprechen* is German for hands-free talking.
+
+## Before you use it
+
+**Anybody your microphone can hear can type into that window.** If an AI agent asks "Shall I delete this?" there, a "Computer, yes" from the next room, a video or a phone call counts as your answer. So:
+
+- switch it off when others are around ("Computer, microphone off"),
+- let the agent keep its own confirmations for risky commands,
+- remember that speech recognition gets words wrong. What was heard is sent without asking you first; with `--no-return` it is only pasted and you press Return yourself.
+
+## What you need
+
+- Linux with [Hyprland](https://hypr.land) and PipeWire (`pw-record`)
+- `wl-clipboard`, Python 3.10 or newer (nothing from pip), `notify-send` if you want to see what was heard
+- `whisper-cli` from whisper.cpp and one of its models. A graphics card is a good idea: a Radeon RX 6900 XT needs about 1.3 s for 10 s of speech with `large-v3-turbo` (q5_0).
+- a terminal that pastes with Ctrl+Shift+V
+
+Tested on one computer only: Omarchy 4.6, Hyprland 0.57 with a Lua configuration, foot, German speech, a DJI Mic 3 over Bluetooth. The call for Hyprland without Lua is in the code but was never tried.
+
+## Install
+
+```bash
+git clone https://github.com/achildrenmile/freisprechen
+ln -s "$PWD/freisprechen/freisprechen" ~/.local/bin/
+
+export FREISPRECHEN_MODEL=~/whisper.cpp/models/ggml-large-v3-turbo-q5_0.bin
+export FREISPRECHEN_WHISPER=~/whisper.cpp/build/bin/whisper-cli   # if it is not on your PATH
+export FREISPRECHEN_LANG=en                                       # default: de
+```
+
+## Use
+
+```bash
+freisprechen                         # for the window that is active right now
+freisprechen --window 0x561c4bd466d0 # for another one, address from: hyprctl clients
+freisprechen --dry                   # only print what would be sent, good for a first try
+```
+
+| You say | What happens |
+|---|---|
+| "Computer, open the list" | "Open the list" is sent |
+| "Computer", then within ten seconds "open the list" | the same |
+| anything without the wake word | dropped |
+| "Computer, microphone off" (German: "Computer, Mikrofon aus") | the program ends |
+
+| Option | |
+|---|---|
+| `--wake Alfred` | another wake word; long, clear words work best |
+| `--pause 2.5` | more time to think inside a sentence |
+| `--no-return` | paste only |
+| `--device 1` | which graphics card whisper.cpp uses |
+
+If you are working in another window, the target window comes to the front for about a second and you are taken back. Wayland gives the clipboard only to the active window, so there is no way around it.
+
+## What happens to the sound
+
+The program listens all the time, but only to the loudness. When somebody speaks, that piece goes to whisper.cpp as a file in memory (`XDG_RUNTIME_DIR`) and is deleted right after. Only then can the program tell whether it began with the wake word. Sentences without it are not shown, stored or sent. The program itself opens no network connection.
+
+Sentences that are sent are printed in the terminal where the program runs and appear in a notification.
+
+## How it finds a sentence
+
+By loudness against the noise of the room, not by a model for speech. It is simple and needs next to no computing time, but music or a loud fan can start a recognition for nothing. Without the wake word nothing comes of it.
+
+## Test
+
+```bash
+python3 -m unittest discover test
+```
+
+Needs no microphone, no Whisper and no Hyprland.
+
+## Alternatives
+
+Found while looking around, not tried: [voice-to-claude](https://github.com/Eumaios1212/voice-to-claude) (wake word "OK Claude"), [voxtty](https://docs.rs/crate/voxtty/latest), [EasySpeak](https://pypi.org/project/easyspeak-linux/) (whole desktop). If a key is fine for you, Claude Code has [`/voice`](https://code.claude.com/docs/en/voice-dictation) built in, which sends the sound to Anthropic, and [Voxtype](https://voxtype.io) works locally.
+
+## License
+
+[MIT](LICENSE). Written with Claude Code.

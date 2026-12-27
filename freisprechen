@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Talk to one terminal window hands-free, for example to Claude Code. Runs on Hyprland, recognises speech locally.
+
+A sentence that starts with the wake word is turned into text by whisper.cpp, pasted into one window and sent with
+Return. Everything else is dropped. No recording is kept and nothing leaves the computer.
+"""
+import argparse, array, collections, json, math, os, re, shutil, subprocess, sys, tempfile, time, wave
+from operator import mul
+
+RATE, FRAME = 16000, 480            # 30 ms of sound
+SHORTEST, LONGEST = 0.35, 120       # seconds of speech
+FOLLOW = 10                         # seconds to go on after the wake word alone
+MARGIN, LEAST = 12, 22              # dB over the noise of the room, and the least that counts as speech
+
+TEXT = {
+    'de': dict(listen='Ich höre zu', how='Beginne mit „{w}“. Ende: „{w}, Mikrofon aus“.', yes='Ja?', go='Sprich weiter.', sent='Gesendet',
+               off='Mikrofon aus', gone='Fenster nicht gefunden', front='Nicht gesendet: Das Fenster ließ sich nicht nach vorne holen',
+               changed='Nicht abgeschickt: Das Fenster hat gewechselt', stop=r'mikrofon aus|hör auf zuzuhören'),
+    'en': dict(listen='Listening', how='Start with "{w}". To end: "{w}, microphone off".', yes='Yes?', go='Go on.', sent='Sent',
+               off='Microphone off', gone='Window not found', front='Not sent: the window did not come to the front',
+               changed='Not sent off: another window became active', stop=r'microphone off|stop listening'),
+}
+
+def arguments(argv=None):
+    env = os.environ.get
+    p = argparse.ArgumentParser(prog='freisprechen', description='Talk to one terminal window hands-free (Hyprland, whisper.cpp).')
+    p.add_argument('--window', default='', help='Hyprland address of the window, 0x...; default: the window that is active at the start')
+    p.add_argument('--model', default=env('FREISPRECHEN_MODEL', ''), help='ggml model of whisper.cpp (or FREISPRECHEN_MODEL)')
+    p.add_argument('--whisper', default=env('FREISPRECHEN_WHISPER', 'whisper-cli'), help='path of whisper-cli (or FREISPRECHEN_WHISPER)')
+    p.add_argument('--device', default=env('FREISPRECHEN_DEVICE', ''), help='graphics card for whisper-cli -dev, 0, 1, ... (or FREISPRECHEN_DEVICE)')
+    p.add_argument('--lang', default=env('FREISPRECHEN_LANG', 'de'), help='language spoken, de, en, ... (or FREISPRECHEN_LANG; default: de)')
+    p.add_argument('--wake', default=env('FREISPRECHEN_WAKE', 'Computer'), help='wake word (or FREISPRECHEN_WAKE; default: Computer)')
+    p.add_argument('--pause', type=float, default=1.5, help='seconds of silence that end a sentence (default: 1.5)')
+    p.add_argument('--no-return', action='store_true', help='only paste, do not press Return')
+    p.add_argument('--dry', action='store_true', help='only print what would be sent')
+    p.add_argument('--wav', default='', help='read a 16 kHz mono 16 bit WAV file instead of the microphone, for tests')
+    return p.parse_args(argv)
+
+class Handsfree:
+    def __init__(self, a):
+        self.a, self.t = a, TEXT.get(a.lang, TEXT['en'])
+        self.wake = re.compile(rf'^\W*(?:hey |hallo |hello |okay |ok )?{re.escape(a.wake)}\b[\s,.:;!?–-]*', re.I)
+        self.stop = re.compile(rf'^\W*(?:{self.t["stop"]})\W*$', re.I)
+        self.window = a.window
+
+    # --- the desktop
+
+    def say(self, title, text=''):
+        print(time.strftime('%H:%M:%S'), title, text, flush=True)
+        if not self.a.dry and shutil.which('notify-send'):
+            subprocess.run(['notify-send', '-a', 'freisprechen', '-t', '2500', title, text[:200]], check=False)
+
+    @staticmethod
+    def hypr(what):
+        return json.loads(subprocess.run(['hyprctl', what, '-j'], capture_output=True, text=True).stdout or 'null')
+
+    def active(self): return (self.hypr('activewindow') or {}).get('address')
+    def exists(self): return any(c['address'] == self.window for c in self.hypr('clients') or [])
+
+    @staticmethod
+    def dispatch(lua, old):
+        """Hyprland with a Lua config wants Lua, others the classic words."""
+        r = subprocess.run(['hyprctl', 'dispatch', lua], capture_output=True, text=True)
+        if r.stdout.strip() != 'ok': subprocess.run(['hyprctl', 'dispatch', *old], capture_output=True)
+
+    def focus(self, address):
+        self.dispatch(f'hl.dsp.focus({{ window = "address:{address}" }})', ['focuswindow', f'address:{address}'])
+
+    def key(self, mods, k):
+        self.dispatch(f'hl.dsp.send_shortcut({{ mods = "{mods}", key = "{k}", window = "address:{self.window}" }})',
+                      ['sendshortcut', f'{mods},{k},address:{self.window}'])
+
+    def send(self, text):
+        """A program only gets the clipboard while its window is active, so bring it to the front, paste, and go back."""
+        if self.a.dry: self.say('->', text); return
+        if not self.exists(): self.say(self.t['gone']); sys.exit(1)
+        back, old = self.active(), subprocess.run(['wl-paste', '-n'], capture_output=True).stdout
+        if back != self.window: self.focus(self.window); time.sleep(0.3)
+        if self.active() != self.window: self.say(self.t['front']); return
+        subprocess.run(['wl-copy'], input=text.encode(), check=True); time.sleep(0.2)
+        self.key('CTRL SHIFT', 'V'); time.sleep(0.4)
+        if not self.a.no_return:
+            if self.active() != self.window: self.say(self.t['changed']); return
+            self.key('', 'Return'); time.sleep(0.2)
+        if old: subprocess.run(['wl-copy'], input=old, check=False)
+        if back and back != self.window: self.focus(back)
+        self.say(self.t['sent'], text)
+
+    # --- the sound
+
+    def text_of(self, pcm):
+        """whisper-cli wants a file: it lies in memory (XDG_RUNTIME_DIR) for a moment and is removed at once."""
+        fd, path = tempfile.mkstemp(suffix='.wav', dir=os.environ.get('XDG_RUNTIME_DIR')); os.close(fd)
+        try:
+            with wave.open(path, 'wb') as w: w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE); w.writeframes(pcm)
+            cmd = [self.a.whisper, '-m', self.a.model, '-l', self.a.lang, '-nt', '-np', '-f', path] + (['-dev', self.a.device] if self.a.device else [])
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+            if r.returncode: print('whisper-cli:', r.stderr.strip()[-400:], file=sys.stderr, flush=True)
+            return ' '.join(r.stdout.split()).strip(' "»«„“')
+        finally: os.unlink(path)
+
+    def frames(self):
+        if self.a.wav:
+            with wave.open(self.a.wav, 'rb') as w:
+                if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (RATE, 1, 2): sys.exit('the WAV file must be 16 kHz, mono, 16 bit')
+                data = w.readframes(w.getnframes())
+            for i in range(0, len(data) - FRAME * 2 + 1, FRAME * 2): yield data[i:i + FRAME * 2]
+            return
+        mic = subprocess.Popen(['pw-record', '--rate', str(RATE), '--channels', '1', '--format', 's16', '--raw', '-'], stdout=subprocess.PIPE)
+        try:
+            while len(b := mic.stdout.read(FRAME * 2)) == FRAME * 2: yield b
+        finally: mic.terminate()
+
+    def sentences(self):
+        """Cuts the sound where somebody speaks: louder than the room for three frames, until a pause."""
+        before, talk, quiet, loud, floor = collections.deque(maxlen=14), [], 0, 0, None
+        def done(): return b''.join(talk), (len(talk) - quiet) * FRAME / RATE
+        for b in self.frames():
+            s = array.array('h', b); db = 10 * math.log10(sum(map(mul, s, s)) / FRAME + 1)
+            floor = db if floor is None or db < floor else floor + 0.01   # follows the room slowly
+            on = db > max(floor + MARGIN, LEAST)
+            if not talk:
+                before.append(b); loud = loud + 1 if on else 0
+                if loud >= 3: talk, quiet = list(before), 0
+                continue
+            talk.append(b); quiet = 0 if on else quiet + 1
+            if quiet * FRAME / RATE < self.a.pause and len(talk) * FRAME / RATE < LONGEST: continue
+            pcm, length = done(); talk, loud = [], 0; before.clear()
+            if length >= SHORTEST: yield pcm, length
+        if talk and done()[1] >= SHORTEST: yield done()
+
+    def understand(self, text, follow=False):
+        """What to do with a sentence: ('drop' | 'more' | 'stop' | 'send', text)."""
+        m = self.wake.match(text)
+        if not m and not follow: return 'drop', ''
+        rest = (text[m.end():] if m else text).strip()
+        if not rest: return 'more' if m else 'drop', ''
+        if self.stop.match(rest): return 'stop', ''
+        return 'send', rest[0].upper() + rest[1:]
+
+    def run(self):
+        self.say(self.t['listen'], self.t['how'].format(w=self.a.wake)); until = 0
+        for pcm, length in self.sentences():
+            follow, until = time.time() < until, 0
+            what, text = self.understand(self.text_of(pcm), follow)
+            if what == 'drop': print(time.strftime('%H:%M:%S'), f'no wake word, dropped ({length:.0f} s)', flush=True)
+            elif what == 'more': until = time.time() + FOLLOW; self.say(self.t['yes'], self.t['go'])
+            elif what == 'stop': self.say(self.t['off']); return
+            else: self.send(text)
+
+def main():
+    a = arguments()
+    if not a.model or not os.path.exists(os.path.expanduser(a.model)): sys.exit('no model: give --model or set FREISPRECHEN_MODEL')
+    a.model, a.whisper = os.path.expanduser(a.model), os.path.expanduser(a.whisper)
+    need = [a.whisper] + ([] if a.wav else ['pw-record']) + ([] if a.dry else ['hyprctl', 'wl-copy', 'wl-paste'])
+    missing = [n for n in need if not shutil.which(n)]
+    if missing: sys.exit('not found: ' + ', '.join(missing))
+    h = Handsfree(a)
+    if not a.dry:
+        h.window = h.window or h.active()
+        if not h.exists(): sys.exit(f'window {h.window} not found')
+    try: h.run()
+    except KeyboardInterrupt: pass
+
+if __name__ == '__main__': main()
