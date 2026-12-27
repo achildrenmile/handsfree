@@ -203,7 +203,10 @@ class Handsfree:
             mic = subprocess.Popen(['pw-record', '--rate', str(RATE), '--channels', '1', '--format', 's16', '--raw', '-'], stdout=subprocess.PIPE)
             try:
                 while not self.muted and len(b := mic.stdout.read(FRAME * 2)) == FRAME * 2: yield b
-            finally: mic.terminate(); mic.wait()
+            finally:
+                mic.stdout.close(); mic.terminate()      # closed first: with a full pipe pw-record would never end
+                try: mic.wait(2)
+                except subprocess.TimeoutExpired: mic.kill(); mic.wait()
             if not self.muted: return
             yield None                          # forget the half sentence; the microphone is closed from here on
             self.say(self.t['mute'], state='mute')

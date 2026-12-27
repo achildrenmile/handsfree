@@ -78,9 +78,11 @@ class Target(unittest.TestCase):
         self.assertEqual(self.go(['--window', '0x2'], 'Los', self.W, '0x3'), [('focus', '0x2'), ('0x2', 'CTRL SHIFT', 'V'), ('0x2', '', 'Return'), ('focus', '0x3'), 'Sent'])
 
 class Mute(unittest.TestCase):
-    def test_microphone_is_closed_and_opened_again(self):
+    def test_microphone_is_closed_and_opened_again(self): self.toggled('exec cat /dev/zero')
+    def test_a_microphone_that_does_not_want_to_end(self): self.toggled("trap '' TERM PIPE\nhead -c 200000 /dev/zero\nexec sleep 30")
+    def toggled(self, sound):
         with tempfile.TemporaryDirectory() as d:                    # a pw-record that counts its starts and gives quiet noise
-            Path(d, 'pw-record').write_text(f'#!/bin/sh\necho $$ >> {d}/pids\nexec cat /dev/zero\n'); Path(d, 'pw-record').chmod(0o755); Path(d, 'm').touch()
+            Path(d, 'pw-record').write_text(f'#!/bin/sh\necho $$ >> {d}/pids\n{sound}\n'); Path(d, 'pw-record').chmod(0o755); Path(d, 'm').touch()
             env = {**os.environ, 'PATH': f'{d}:' + os.environ['PATH']}
             p = subprocess.Popen([sys.executable, SCRIPT, '--dry', '--no-wave', '--ui', 'en', '--model', f'{d}/m', '--whisper', 'true'], env=env, stdout=subprocess.PIPE, text=True)
             pids = lambda: [int(x) for x in Path(d, 'pids').read_text().split()]
