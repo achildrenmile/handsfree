@@ -4,7 +4,7 @@
 A sentence that starts with the wake word is turned into text by whisper.cpp, pasted into one window and sent with
 Return. Everything else is dropped. No recording is kept and nothing leaves the computer.
 """
-import argparse, array, collections, itertools, json, math, os, re, shutil, socket, subprocess, sys, tempfile, time, wave
+import argparse, array, collections, itertools, json, math, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, wave
 from operator import mul
 
 RATE, FRAME = 16000, 480            # 30 ms of sound
@@ -14,20 +14,22 @@ MARGIN, LEAST = 12, 22              # dB over the noise of the room, and the lea
 
 # What the program says on the screen. One entry per language; a missing one falls back to English.
 TEXT = {
-    'en': dict(listen='Listening', how='Start with "{w}". To end: "{w}, microphone off".', yes='Yes?', go='Go on.', sent='Sent', off='Microphone off',
+    'en': dict(listen='Listening', how='Start with "{w}". To end: "{w}, microphone off".', yes='Yes?', go='Go on.', sent='Sent', mute='Muted', off='Microphone off',
                gone='Window not found', front='Not sent: the window did not come to the front', changed='Not sent off: another window became active'),
-    'de': dict(listen='Ich höre zu', how='Beginne mit „{w}“. Ende: „{w}, Mikrofon aus“.', yes='Ja?', go='Sprich weiter.', sent='Gesendet', off='Mikrofon aus',
+    'de': dict(listen='Ich höre zu', how='Beginne mit „{w}“. Ende: „{w}, Mikrofon aus“.', yes='Ja?', go='Sprich weiter.', sent='Gesendet', mute='Stumm', off='Mikrofon aus',
                gone='Fenster nicht gefunden', front='Nicht gesendet: Das Fenster ließ sich nicht nach vorne holen', changed='Nicht abgeschickt: Das Fenster hat gewechselt'),
-    'it': dict(listen='In ascolto', how='Inizia con "{w}". Per finire: "{w}, spegni il microfono".', yes='Sì?', go='Continua.', sent='Inviato', off='Microfono spento',
+    'it': dict(listen='In ascolto', how='Inizia con "{w}". Per finire: "{w}, spegni il microfono".', yes='Sì?', go='Continua.', sent='Inviato', mute='Muto', off='Microfono spento',
                gone='Finestra non trovata', front='Non inviato: la finestra non è venuta in primo piano', changed='Non inviato: la finestra attiva è cambiata'),
-    'fr': dict(listen='À l’écoute', how='Commencez par « {w} ». Pour finir : « {w}, coupe le micro ».', yes='Oui ?', go='Continuez.', sent='Envoyé', off='Micro coupé',
+    'fr': dict(listen='À l’écoute', how='Commencez par « {w} ». Pour finir : « {w}, coupe le micro ».', yes='Oui ?', go='Continuez.', sent='Envoyé', mute='Muet', off='Micro coupé',
                gone='Fenêtre introuvable', front='Non envoyé : la fenêtre n’est pas passée au premier plan', changed='Non envoyé : la fenêtre active a changé'),
-    'es': dict(listen='Escuchando', how='Empieza con «{w}». Para terminar: «{w}, apaga el micrófono».', yes='¿Sí?', go='Continúa.', sent='Enviado', off='Micrófono apagado',
+    'es': dict(listen='Escuchando', how='Empieza con «{w}». Para terminar: «{w}, apaga el micrófono».', yes='¿Sí?', go='Continúa.', sent='Enviado', mute='Silencio', off='Micrófono apagado',
                gone='Ventana no encontrada', front='No enviado: la ventana no pasó al frente', changed='No enviado: la ventana activa cambió'),
 }
 # "<wake word>, ..." that ends the program. All of them always work, whatever language was recognised; --stop adds more.
 STOP = ['microphone off', 'mic off', 'stop listening', 'mikrofon aus', 'hör auf zuzuhören', 'spegni il microfono', 'smetti di ascoltare',
         'coupe le micro', 'arrête d.écouter', 'apaga el micrófono', 'deja de escuchar']
+# "<wake word>, ..." that closes the microphone until somebody unmutes by key or click.
+MUTE = ['mute', 'mute yourself', 'stumm', 'stumm schalten', 'stummschalten', 'schalte? dich stumm', 'muto', 'silenzia', 'muet', 'silencio', 'siléncia?te', 'pause', 'pausa']
 GREET = 'hey|hi|hello|hallo|ok|okay|ciao|salut|hola'
 
 def listed(text): return [x.strip() for x in text.split(',') if x.strip()]
@@ -44,6 +46,7 @@ def arguments(argv=None):
     p.add_argument('--stop', default=env('HANDSFREE_STOP', ''), help='more phrases that end the program, separated by commas (or HANDSFREE_STOP)')
     p.add_argument('--ui', default=env('HANDSFREE_UI', ''), help=f'language of the messages: {", ".join(TEXT)} (or HANDSFREE_UI; default: that of the desktop)')
     p.add_argument('--pause', type=float, default=1.5, help='seconds of silence that end a sentence (default: 1.5)')
+    p.add_argument('--toggle', action='store_true', help='mute or unmute the handsfree that is running, for a key')
     p.add_argument('--no-wave', action='store_true', help='no display at the top right (needs Quickshell, qs)')
     p.add_argument('--no-return', action='store_true', help='only paste, do not press Return')
     p.add_argument('--dry', action='store_true', help='only print what would be sent')
@@ -53,10 +56,10 @@ def arguments(argv=None):
 class Wave:
     """The display at the top right, see wave.qml. Without Quickshell everything here does nothing."""
     def __init__(self, on):
-        self.link = self.app = None; qml = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'wave.qml')
+        self.link = self.app = self.path = None; qml = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'wave.qml')
         if not on or not shutil.which('qs') or not os.path.exists(qml): return
-        path = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir(), f'handsfree-{os.getpid()}.sock')
-        self.app = subprocess.Popen(['qs', '-p', qml], env={**os.environ, 'HANDSFREE_SOCKET': path}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.path = path = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir(), f'handsfree-{os.getpid()}.sock')
+        self.app = subprocess.Popen(['qs', '-p', qml], env={**os.environ, 'HANDSFREE_SOCKET': path, 'HANDSFREE_PID': str(os.getpid())}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(50):
             try: self.link = socket.socket(socket.AF_UNIX); self.link.connect(path); self.link.settimeout(0.05); return
             except OSError: self.link = None; time.sleep(0.1)
@@ -67,7 +70,8 @@ class Wave:
         except OSError: self.link = None
     def close(self):
         if self.link: self.link.close(); self.link = None
-        if self.app: self.app.terminate(); self.app = None
+        if self.app: self.app.terminate(); self.app.wait(); self.app = None
+        if self.path and os.path.exists(self.path): os.remove(self.path)
 
 class Handsfree:
     def __init__(self, a):
@@ -77,7 +81,8 @@ class Handsfree:
         self.words = listed(a.wake) or ['Computer']
         self.wake = re.compile(rf'(?:^|(?<=[.!?…]))\W*(?:(?:{GREET})\W+)?(?:{"|".join(map(re.escape, self.words))})\b[\s,.:;!?–-]*', re.I)
         self.stop = re.compile(rf'^\W*(?:{"|".join(STOP + [re.escape(x) for x in listed(a.stop)])})\W*$', re.I)
-        self.window, self.levels, self.wave = a.window, '', Wave(False)
+        self.mute = re.compile(rf'^\W*(?:{"|".join(MUTE)})\W*$', re.I)
+        self.window, self.levels, self.wave, self.muted = a.window, '', Wave(False), False
 
     # --- the desktop
 
@@ -152,10 +157,16 @@ class Handsfree:
                 data = w.readframes(w.getnframes())
             for i in range(0, len(data) - FRAME * 2 + 1, FRAME * 2): yield data[i:i + FRAME * 2]
             return
-        mic = subprocess.Popen(['pw-record', '--rate', str(RATE), '--channels', '1', '--format', 's16', '--raw', '-'], stdout=subprocess.PIPE)
-        try:
-            while len(b := mic.stdout.read(FRAME * 2)) == FRAME * 2: yield b
-        finally: mic.terminate()
+        while True:
+            mic = subprocess.Popen(['pw-record', '--rate', str(RATE), '--channels', '1', '--format', 's16', '--raw', '-'], stdout=subprocess.PIPE)
+            try:
+                while not self.muted and len(b := mic.stdout.read(FRAME * 2)) == FRAME * 2: yield b
+            finally: mic.terminate(); mic.wait()
+            if not self.muted: return
+            yield None                          # forget the half sentence; the microphone is closed from here on
+            self.say(self.t['mute'], state='mute')
+            while self.muted: time.sleep(0.2)
+            self.say(self.t['listen'])
 
     def sentences(self):
         """Cuts the sound where somebody speaks: louder than the room for three frames, until a pause."""
@@ -164,6 +175,7 @@ class Handsfree:
         def done(): return b''.join(talk), (len(talk) - quiet - lead) * FRAME / RATE   # without the moment before the speech
         tick, shown, lead = itertools.count(), False, 0
         for b in self.frames():
+            if b is None: talk, loud, shown = [], 0, False; before.clear(); room.clear(); floor = 0; continue
             s = array.array('h', b); db = 10 * math.log10(sum(map(mul, s, s)) / FRAME + 1)
             if db > 1: room.append(db)             # a microphone that starts gives true silence for a moment, which is no room
             if len(room) < 10: continue
@@ -183,12 +195,13 @@ class Handsfree:
         if talk and done()[1] >= SHORTEST: yield done()
 
     def understand(self, text, follow=False):
-        """What to do with a sentence: ('drop' | 'more' | 'stop' | 'send', text)."""
+        """What to do with a sentence: ('drop' | 'more' | 'stop' | 'mute' | 'send', text)."""
         m = self.wake.search(text)   # also after other sentences, if there was no pause between them
         if not m and not follow: return 'drop', ''
         rest = (text[m.end():] if m else text).strip()
         if not rest: return 'more' if m else 'drop', ''
         if self.stop.match(rest): return 'stop', ''
+        if self.mute.match(rest): return 'mute', ''
         return 'send', rest[0].upper() + rest[1:]
 
     def run(self):
@@ -198,17 +211,33 @@ class Handsfree:
             what, text = self.understand(self.text_of(pcm), follow)
             if what == 'drop': self.wave.tell(state='hide'); print(time.strftime('%H:%M:%S'), f'no wake word, dropped ({length:.0f} s, {self.levels})', flush=True)
             elif what == 'more': until = time.time() + FOLLOW; self.say(self.t['yes'], self.t['go'], 'more')
+            elif what == 'mute': self.muted = True
             elif what == 'stop': self.say(self.t['off']); return
             else: self.send(text)
 
+def running():
+    """Process ids of the other handsfree of this user."""
+    for p in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            with open(f'/proc/{p}/cmdline', 'rb') as f: args = f.read().decode(errors='replace').split('\0')
+            if os.stat(f'/proc/{p}').st_uid == os.getuid() and 'python' in args[0] and os.path.basename(args[1]) == 'handsfree' and '--toggle' not in args: yield int(p)
+        except (OSError, IndexError): pass
+
 def main():
     a = arguments()
+    if a.toggle:
+        found = list(running())
+        for p in found: os.kill(p, signal.SIGUSR1)
+        sys.exit(None if found else 'handsfree is not running')
+    toggled = []
+    signal.signal(signal.SIGUSR1, lambda *_: toggled.append(1) if h is None else setattr(h, 'muted', not h.muted)); h = None
     if not a.model or not os.path.exists(os.path.expanduser(a.model)): sys.exit('no model: give --model or set HANDSFREE_MODEL')
     a.model, a.whisper = os.path.expanduser(a.model), os.path.expanduser(a.whisper)
     need = [a.whisper] + ([] if a.wav else ['pw-record']) + ([] if a.dry else ['hyprctl', 'wl-copy', 'wl-paste'])
     missing = [n for n in need if not shutil.which(n)]
     if missing: sys.exit('not found: ' + ', '.join(missing))
-    h = Handsfree(a)
+    h = Handsfree(a); h.muted = len(toggled) % 2 == 1
+    signal.signal(signal.SIGTERM, signal.default_int_handler)      # tidy up when stopped
     if not a.dry:
         h.window = h.window or h.active()
         if not h.exists(): sys.exit(f'window {h.window} not found')

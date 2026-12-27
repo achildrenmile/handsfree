@@ -50,6 +50,7 @@ handsfree --dry                   # only print what would be sent, good for a fi
 | "Computer, open the list" | "Open the list" is sent |
 | "Computer", then within ten seconds "open the list" | the same |
 | anything without the wake word | dropped |
+| "Computer, mute" | the microphone is closed until you unmute, see below |
 | "Computer, microphone off" | the program ends |
 
 | Option | |
@@ -60,6 +61,7 @@ handsfree --dry                   # only print what would be sent, good for a fi
 | `--ui fr` | language of the messages: en, de, it, fr, es; default: that of your desktop |
 | `--pause 2.5` | more time to think inside a sentence |
 | `--no-return` | paste only |
+| `--toggle` | mute or unmute the handsfree that is running, then exit |
 | `--no-wave` | no display at the top right |
 | `--device 1` | which graphics card whisper.cpp uses |
 
@@ -87,6 +89,16 @@ The program listens all the time, but only to the loudness. When somebody speaks
 
 Sentences that are sent are printed in the terminal where the program runs.
 
+## Mute
+
+"Computer, mute" (also "stumm", "muto", "muet", "silencio" or "pause") closes the microphone. Nothing is recorded and Whisper is not started, so the graphics card has nothing to do. A small sign stays at the top right.
+
+A closed microphone cannot hear "unmute". Click the sign, or bind a key to `handsfree --toggle`, which works in both directions. For Hyprland with the Lua configuration of Omarchy, in `~/.config/hypr/bindings.lua`:
+
+```lua
+o.bind("SUPER + H", "Mute or unmute hands-free", os.getenv("HOME") .. "/.local/bin/handsfree --toggle")
+```
+
 ## The wave
 
 While somebody speaks, a small wave appears at the top right. It moves with the loudness, so you see that the microphone hears you. It appears for all speech, because the wake word is only known once Whisper has read the sentence:
@@ -97,7 +109,7 @@ While somebody speaks, a small wave appears at the top right. It moves with the 
 - blue: only the wake word was heard, go on speaking,
 - gone without a word: no wake word, dropped.
 
-It takes no clicks and no keyboard focus. Without Quickshell you get notifications instead.
+It takes no clicks, except on the mute sign, and no keyboard focus. Without Quickshell you get notifications instead.
 
 ## How it finds a sentence
 

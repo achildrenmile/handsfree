@@ -1,5 +1,5 @@
 """python3 -m unittest discover test      needs no microphone, no Whisper and no Hyprland."""
-import array, importlib.machinery, importlib.util, math, os, random, subprocess, sys, tempfile, unittest, wave
+import array, importlib.machinery, importlib.util, math, os, random, signal, subprocess, sys, tempfile, time, unittest, wave
 from pathlib import Path
 SCRIPT = Path(__file__).resolve().parent.parent / 'handsfree'
 sys.dont_write_bytecode = True
@@ -32,6 +32,9 @@ class Understand(unittest.TestCase):
             self.assertEqual(self.h.understand('Computer, ' + x)[0], 'stop', x)
         self.assertEqual(self.h.understand('Computer, ist das Mikrofon aus?')[0], 'send')
         self.assertEqual(f.Handsfree(f.arguments(['--stop', 'ugasni mikrofon'])).understand('Computer, ugasni mikrofon.')[0], 'stop')
+    def test_mute(self):
+        for x in ('stumm.', 'Mute', 'schalt dich stumm', 'pause', 'silencio'): self.assertEqual(self.h.understand('Computer, ' + x)[0], 'mute', x)
+        self.assertEqual(self.h.understand('Stumm.')[0], 'drop'); self.assertEqual(self.h.understand('Computer, mach eine Pause beim Bauen')[0], 'send')
     def test_other_wake_words(self):
         h = f.Handsfree(f.arguments(['--wake', 'Alfred, Ordinateur']))
         self.assertEqual(h.understand('Alfred, guten Morgen'), ('send', 'Guten Morgen')); self.assertEqual(h.understand('Ordinateur, ouvre la liste'), ('send', 'Ouvre la liste'))
@@ -48,6 +51,21 @@ class Display(unittest.TestCase):
             heard = iter(['Nur ein Gespräch.', 'Computer, los']); h.text_of = lambda pcm: next(heard); h.run()
             self.assertEqual([k['state'] for k in told if 'state' in k], ['note', 'listen', 'think', 'hide', 'listen', 'think', 'sent', 'hide'])
             self.assertTrue(all(0 <= k['level'] for k in told if 'level' in k)); self.assertGreater(max(k.get('level', 0) for k in told), 0.5)
+
+class Mute(unittest.TestCase):
+    def test_microphone_is_closed_and_opened_again(self):
+        with tempfile.TemporaryDirectory() as d:                    # a pw-record that counts its starts and gives quiet noise
+            Path(d, 'pw-record').write_text(f'#!/bin/sh\necho $$ >> {d}/pids\nexec cat /dev/zero\n'); Path(d, 'pw-record').chmod(0o755); Path(d, 'm').touch()
+            env = {**os.environ, 'PATH': f'{d}:' + os.environ['PATH']}
+            p = subprocess.Popen([sys.executable, SCRIPT, '--dry', '--no-wave', '--ui', 'en', '--model', f'{d}/m', '--whisper', 'true'], env=env, stdout=subprocess.PIPE, text=True)
+            pids = lambda: [int(x) for x in Path(d, 'pids').read_text().split()]
+            try:
+                self.assertIn('Listening', p.stdout.readline()); time.sleep(0.4); self.assertEqual(len(pids()), 1)
+                os.kill(p.pid, signal.SIGUSR1); self.assertIn('Muted', p.stdout.readline()); time.sleep(0.4)
+                self.assertFalse(Path(f'/proc/{pids()[0]}').exists()); self.assertEqual(len(pids()), 1)
+                os.kill(p.pid, signal.SIGUSR1); self.assertIn('Listening', p.stdout.readline()); time.sleep(0.4); self.assertEqual(len(pids()), 2)
+            finally: p.terminate(); p.wait(5); p.stdout.close()
+            self.assertFalse(Path(f'/proc/{pids()[1]}').exists())
 
 class Languages(unittest.TestCase):
     def ask(self, lang, heard, times=1):

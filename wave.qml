@@ -1,6 +1,6 @@
 // The small display of handsfree at the top right: a wave while somebody speaks, then what became of the sentence.
 // Started by handsfree, which writes one JSON line for each change into the socket HANDSFREE_SOCKET:
-//   {"level": 0..1}   or   {"state": "listen" | "think" | "more" | "sent" | "note" | "hide", "text": "..."}
+//   {"level": 0..1}   or   {"state": "listen" | "think" | "more" | "sent" | "note" | "mute" | "hide", "text": "..."}
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -12,7 +12,7 @@ ShellRoot {
   property string text: ""
   property var levels: Array(28).fill(0)
   readonly property bool waving: mode === "listen" || mode === "more"
-  readonly property color tone: mode === "sent" ? "#7fd88f" : mode === "note" ? "#f0a35e" : mode === "more" ? "#7cc4ff" : "#e8e8ee"
+  readonly property color tone: mode === "sent" ? "#7fd88f" : mode === "note" || mode === "mute" ? "#f0a35e" : mode === "more" ? "#7cc4ff" : "#e8e8ee"
 
   function take(line) {
     let m; try { m = JSON.parse(line) } catch (e) { return }
@@ -40,19 +40,21 @@ ShellRoot {
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.namespace: "handsfree"
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-    mask: Region {}                       // clicks go through to what is below
+    mask: root.mode === "mute" ? button : nothing      // clicks go through to what is below, except on the mute sign
+    Region { id: nothing }
+    Region { id: button; item: card }
 
     Rectangle {
       id: card
       anchors { right: parent.right; top: parent.top }
-      width: parent.width; height: root.text ? 84 : 56; radius: 14
+      width: root.mode === "mute" ? sign.implicitWidth + 44 : parent.width; height: root.mode === "mute" ? 32 : root.text ? 84 : 56; radius: 14
       color: "#e6181a20"; border { width: 1; color: Qt.alpha(root.tone, 0.45) }
       opacity: root.mode === "hide" ? 0 : 1
       Behavior on opacity { NumberAnimation { duration: root.mode === "hide" ? 120 : 160; easing.type: Easing.OutCubic } }
       Behavior on height { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
 
       Row {
-        id: bars
+        id: bars; visible: root.mode !== "mute"
         anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; topMargin: 10 }
         height: 36; spacing: 5
         Repeater {
@@ -68,9 +70,12 @@ ShellRoot {
       }
       Text {
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom; margins: 12 }
-        visible: root.text !== ""; text: root.text; textFormat: Text.PlainText
+        visible: root.text !== "" && root.mode !== "mute"; text: root.text; textFormat: Text.PlainText
         color: root.tone; font.pixelSize: 14; elide: Text.ElideRight; horizontalAlignment: Text.AlignHCenter
       }
+      Rectangle { visible: root.mode === "mute"; x: 14; anchors.verticalCenter: parent.verticalCenter; width: 10; height: 10; radius: 5; color: root.tone }
+      Text { id: sign; visible: root.mode === "mute"; x: 32; anchors.verticalCenter: parent.verticalCenter; text: root.text; textFormat: Text.PlainText; color: root.tone; font.pixelSize: 14 }
+      MouseArea { anchors.fill: parent; enabled: root.mode === "mute"; cursorShape: Qt.PointingHandCursor; onClicked: Quickshell.execDetached(["kill", "-USR1", Quickshell.env("HANDSFREE_PID")]) }
     }
   }
 }
