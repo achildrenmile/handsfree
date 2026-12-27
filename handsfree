@@ -9,20 +9,21 @@ from operator import mul
 
 RATE, FRAME = 16000, 480            # 30 ms of sound
 SHORTEST, LONGEST = 0.25, 120       # seconds of speech
-FOLLOW = 10                         # seconds to go on after the wake word alone
+GO_ON = 10                          # seconds to go on after the wake word alone
+TERMINALS = re.compile(r'foot|kitty|alacritty|ghostty|wezterm|konsole|xterm|org\.gnome\.(terminal|console|ptyxis)', re.I)   # window classes
 MARGIN, LEAST = 12, 22              # dB over the noise of the room, and the least that counts as speech
 
 # What the program says on the screen. One entry per language; a missing one falls back to English.
 TEXT = {
-    'en': dict(listen='Listening', how='Start with "{w}". To end: "{w}, microphone off".', yes='Yes?', go='Go on.', sent='Sent', mute='Muted', off='Microphone off',
+    'en': dict(listen='Listening', how='Start with "{w}". To end: "{w}, microphone off".', yes='Yes?', go='Go on.', sent='Sent', pasted='Pasted, not sent', mute='Muted', off='Microphone off',
                gone='Window not found', front='Not sent: the window did not come to the front', changed='Not sent off: another window became active'),
-    'de': dict(listen='Ich höre zu', how='Beginne mit „{w}“. Ende: „{w}, Mikrofon aus“.', yes='Ja?', go='Sprich weiter.', sent='Gesendet', mute='Stumm', off='Mikrofon aus',
+    'de': dict(listen='Ich höre zu', how='Beginne mit „{w}“. Ende: „{w}, Mikrofon aus“.', yes='Ja?', go='Sprich weiter.', sent='Gesendet', pasted='Eingefügt, nicht abgeschickt', mute='Stumm', off='Mikrofon aus',
                gone='Fenster nicht gefunden', front='Nicht gesendet: Das Fenster ließ sich nicht nach vorne holen', changed='Nicht abgeschickt: Das Fenster hat gewechselt'),
-    'it': dict(listen='In ascolto', how='Inizia con "{w}". Per finire: "{w}, spegni il microfono".', yes='Sì?', go='Continua.', sent='Inviato', mute='Muto', off='Microfono spento',
+    'it': dict(listen='In ascolto', how='Inizia con "{w}". Per finire: "{w}, spegni il microfono".', yes='Sì?', go='Continua.', sent='Inviato', pasted='Incollato, non inviato', mute='Muto', off='Microfono spento',
                gone='Finestra non trovata', front='Non inviato: la finestra non è venuta in primo piano', changed='Non inviato: la finestra attiva è cambiata'),
-    'fr': dict(listen='À l’écoute', how='Commencez par « {w} ». Pour finir : « {w}, coupe le micro ».', yes='Oui ?', go='Continuez.', sent='Envoyé', mute='Muet', off='Micro coupé',
+    'fr': dict(listen='À l’écoute', how='Commencez par « {w} ». Pour finir : « {w}, coupe le micro ».', yes='Oui ?', go='Continuez.', sent='Envoyé', pasted='Collé, non envoyé', mute='Muet', off='Micro coupé',
                gone='Fenêtre introuvable', front='Non envoyé : la fenêtre n’est pas passée au premier plan', changed='Non envoyé : la fenêtre active a changé'),
-    'es': dict(listen='Escuchando', how='Empieza con «{w}». Para terminar: «{w}, apaga el micrófono».', yes='¿Sí?', go='Continúa.', sent='Enviado', mute='Silencio', off='Micrófono apagado',
+    'es': dict(listen='Escuchando', how='Empieza con «{w}». Para terminar: «{w}, apaga el micrófono».', yes='¿Sí?', go='Continúa.', sent='Enviado', pasted='Pegado, no enviado', mute='Silencio', off='Micrófono apagado',
                gone='Ventana no encontrada', front='No enviado: la ventana no pasó al frente', changed='No enviado: la ventana activa cambió'),
 }
 # "<wake word>, ..." that ends the program. All of them always work, whatever language was recognised; --stop adds more.
@@ -38,6 +39,9 @@ def arguments(argv=None):
     env = os.environ.get
     p = argparse.ArgumentParser(prog='handsfree', description='Talk to one terminal window hands-free (Hyprland, whisper.cpp).')
     p.add_argument('--window', default='', help='Hyprland address of the window, 0x...; default: the window that is active at the start')
+    p.add_argument('--follow', action='store_true', help='send each sentence to the window that is active when you start to speak; Return is only pressed in terminals where a program of --return-in runs')
+    p.add_argument('--return-in', default=env('HANDSFREE_RETURN_IN', 'claude'), help='with --follow: programs that get Return, separated by commas (or HANDSFREE_RETURN_IN; default: claude)')
+    p.add_argument('--name', action='append', default=[], metavar='NAME=0x...', help='"<wake word>, NAME, ..." goes to this window from anywhere; other spellings as "Anna|Hanna=0x..."; may be given several times')
     p.add_argument('--model', default=env('HANDSFREE_MODEL', ''), help='ggml model of whisper.cpp (or HANDSFREE_MODEL)')
     p.add_argument('--whisper', default=env('HANDSFREE_WHISPER', 'whisper-cli'), help='path of whisper-cli (or HANDSFREE_WHISPER)')
     p.add_argument('--device', default=env('HANDSFREE_DEVICE', ''), help='graphics card for whisper-cli -dev, 0, 1, ... (or HANDSFREE_DEVICE)')
@@ -83,6 +87,7 @@ class Handsfree:
         self.stop = re.compile(rf'^\W*(?:{"|".join(STOP + [re.escape(x) for x in listed(a.stop)])})\W*$', re.I)
         self.mute = re.compile(rf'^\W*(?:{"|".join(MUTE)})\W*$', re.I)
         self.window, self.levels, self.wave, self.muted = a.window, '', Wave(False), False
+        self.names = {self.plain(n): w.strip() for x in a.name for names, _, w in [x.rpartition('=')] for n in names.split('|') if self.plain(n)}
 
     # --- the desktop
 
@@ -97,7 +102,35 @@ class Handsfree:
         return json.loads(subprocess.run(['hyprctl', what, '-j'], capture_output=True, text=True).stdout or 'null')
 
     def active(self): return (self.hypr('activewindow') or {}).get('address')
-    def exists(self): return any(c['address'] == self.window for c in self.hypr('clients') or [])
+    def find(self, address): return next((c for c in self.hypr('clients') or [] if c['address'] == address), None)
+    def exists(self): return bool(self.find(self.window))
+
+    @staticmethod
+    def plain(text): return ''.join(c for c in text.lower() if c.isalnum())
+
+    def addressed(self, text):
+        """(window, text without the name) if the sentence starts with a name of --name, else (None, text)."""
+        words = list(re.finditer(r'\S+', text))
+        for n in range(min(4, len(words)), 0, -1):
+            window, rest = self.names.get(self.plain(text[:words[n - 1].end()])), text[words[n - 1].end():].strip(' ,.:;!?–-')
+            if window and rest: return window, rest[0].upper() + rest[1:]
+        return None, text
+
+    @staticmethod
+    def in_front(pid, programs):
+        """Does one of the programs run in the foreground of a terminal that this window (process pid) has opened?"""
+        kids, seen = collections.defaultdict(list), {}
+        for p in filter(str.isdigit, os.listdir('/proc')):
+            try:
+                with open(f'/proc/{p}/stat', errors='replace') as f: head, tail = f.read().rsplit(')', 1)
+            except OSError: continue
+            state, parent, group, _, tty, front = tail.split()[:6]
+            kids[int(parent)].append(int(p)); seen[int(p)] = (head.split('(', 1)[1], tty != '0' and group == front)
+        todo = list(kids[pid])
+        while todo:
+            p = todo.pop(); todo += kids[p]
+            if seen[p][1] and seen[p][0] in programs: return True
+        return False
 
     @staticmethod
     def dispatch(lua, old):
@@ -114,19 +147,28 @@ class Handsfree:
 
     def send(self, text):
         """A program only gets the clipboard while its window is active, so bring it to the front, paste, and go back."""
+        named, text = self.addressed(text)
         if self.a.dry: self.say('->', text, 'sent'); return
-        if not self.exists(): self.say(self.t['gone']); sys.exit(1)
+        if named: self.window = named
+        w = self.find(self.window)
+        if not w:
+            self.say(self.t['gone'])
+            if self.a.follow or named: return
+            sys.exit(1)
+        terminal = bool(TERMINALS.search(w['class']))
+        enter = not self.a.no_return and (not self.a.follow or terminal and self.in_front(w['pid'], listed(self.a.return_in)))
         back, old = self.active(), subprocess.run(['wl-paste', '-n'], capture_output=True).stdout
         if back != self.window: self.focus(self.window); time.sleep(0.3)
         if self.active() != self.window: self.say(self.t['front']); return
         subprocess.run(['wl-copy'], input=text.encode(), check=True); time.sleep(0.2)
-        self.key('CTRL SHIFT', 'V'); time.sleep(0.4)
-        if not self.a.no_return:
+        self.key('CTRL SHIFT' if terminal or not self.a.follow else 'CTRL', 'V'); time.sleep(0.4)
+        if enter:
             if self.active() != self.window: self.say(self.t['changed']); return
             self.key('', 'Return'); time.sleep(0.2)
         if old: subprocess.run(['wl-copy'], input=old, check=False)
         if back and back != self.window: self.focus(back)
-        self.say(self.t['sent'], text, 'sent')
+        title = f" ({w['title'][:30]})" if self.a.follow else ''
+        self.say(self.t['sent' if enter else 'pasted'] + title, text, 'sent' if enter else 'note')
 
     # --- the sound
 
@@ -183,7 +225,9 @@ class Handsfree:
             on = db > max(floor + MARGIN, LEAST)
             if not talk:
                 before.append(b); loud = loud + 1 if on else 0
-                if loud >= 3: talk, quiet, peak, lead = list(before), 0, db, len(before) - 3
+                if loud >= 3:
+                    talk, quiet, peak, lead = list(before), 0, db, len(before) - 3
+                    if self.a.follow: self.window = '' if self.a.dry else self.active() or ''
                 continue
             talk.append(b); quiet = 0 if on else quiet + 1; peak = max(peak, db); self.levels = f'room {floor:.0f} dB, voice {peak:.0f} dB'
             if not shown and len(talk) - quiet > before.maxlen + 8: shown = True; self.wave.tell(state='listen')   # not for a click or a cough
@@ -210,7 +254,7 @@ class Handsfree:
             follow, until = time.time() < until, 0; self.wave.tell(state='think')
             what, text = self.understand(self.text_of(pcm), follow)
             if what == 'drop': self.wave.tell(state='hide'); print(time.strftime('%H:%M:%S'), f'no wake word, dropped ({length:.0f} s, {self.levels})', flush=True)
-            elif what == 'more': until = time.time() + FOLLOW; self.say(self.t['yes'], self.t['go'], 'more')
+            elif what == 'more': until = time.time() + GO_ON; self.say(self.t['yes'], self.t['go'], 'more')
             elif what == 'mute': self.muted = True
             elif what == 'stop': self.say(self.t['off']); return
             else: self.send(text)
@@ -238,7 +282,7 @@ def main():
     if missing: sys.exit('not found: ' + ', '.join(missing))
     h = Handsfree(a); h.muted = len(toggled) % 2 == 1
     signal.signal(signal.SIGTERM, signal.default_int_handler)      # tidy up when stopped
-    if not a.dry:
+    if not a.dry and not a.follow:
         h.window = h.window or h.active()
         if not h.exists(): sys.exit(f'window {h.window} not found')
     h.wave = Wave(not a.no_wave)

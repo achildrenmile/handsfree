@@ -42,6 +42,7 @@ export HANDSFREE_LANG=en,de                                   # the languages yo
 ```bash
 handsfree                         # for the window that is active right now
 handsfree --window 0x561c4bd466d0 # for another one, address from: hyprctl clients
+handsfree --follow                # for whichever window is active when you start to speak
 handsfree --dry                   # only print what would be sent, good for a first try
 ```
 
@@ -61,6 +62,9 @@ handsfree --dry                   # only print what would be sent, good for a fi
 | `--ui fr` | language of the messages: en, de, it, fr, es; default: that of your desktop |
 | `--pause 2.5` | more time to think inside a sentence |
 | `--no-return` | paste only |
+| `--follow` | send to the active window, see below |
+| `--return-in claude` | with `--follow`: the programs that get Return |
+| `--name "Anna=0x..."` | "Computer, Anna, ..." goes to this window from anywhere |
 | `--toggle` | mute or unmute the handsfree that is running, then exit |
 | `--no-wave` | no display at the top right |
 | `--device 1` | which graphics card whisper.cpp uses |
@@ -88,6 +92,18 @@ To add a language for the messages, copy a line in `TEXT` at the top of the scri
 The program listens all the time, but only to the loudness. When somebody speaks, that piece goes to whisper.cpp as a file in memory (`XDG_RUNTIME_DIR`) and is deleted right after. Only then can the program tell whether it began with the wake word. Sentences without it are not shown, stored or sent. The program itself opens no network connection.
 
 Sentences that are sent are printed in the terminal where the program runs.
+
+## The active window instead of a fixed one
+
+With `--follow` a sentence goes to the window that is active when you start to speak, even if you switch while speaking. Return is only pressed if that window is a terminal and Claude Code runs in its foreground (or another program you name with `--return-in`). Everywhere else, for example in a chat, a browser or at a shell prompt, the sentence is only pasted and you press Return yourself. This way a sentence is not sent to a person by accident.
+
+One window can have a name and be reached from anywhere:
+
+```bash
+handsfree --follow --name "Anna|Hanna=0x561c4bd466d0"
+```
+
+"Computer, Anna, how far are you?" goes there, whatever is active. The spellings after `|` are for what the speech recognition makes of the name.
 
 ## Mute
 

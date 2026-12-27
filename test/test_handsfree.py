@@ -52,6 +52,31 @@ class Display(unittest.TestCase):
             self.assertEqual([k['state'] for k in told if 'state' in k], ['note', 'listen', 'think', 'hide', 'listen', 'think', 'sent', 'hide'])
             self.assertTrue(all(0 <= k['level'] for k in told if 'level' in k)); self.assertGreater(max(k.get('level', 0) for k in told), 0.5)
 
+class Target(unittest.TestCase):
+    def go(self, args, text, windows, active, claude=()):
+        h = f.Handsfree(f.arguments(args + ['--ui', 'en'])); did = []; now = [active]
+        h.hypr = lambda what: windows if what == 'clients' else {'address': now[0]}
+        h.focus = lambda a: (did.append(('focus', a)), now.__setitem__(0, a)); h.key = lambda m, k: did.append((h.window, m, k)); h.say = lambda title, *r: did.append(title)
+        h.in_front = lambda pid, programs: pid in claude and programs == ['claude']
+        if h.a.follow: h.window = active
+        run, sleep = f.subprocess.run, f.time.sleep
+        f.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, b'', b''); f.time.sleep = lambda s: None
+        try: h.send(text)
+        finally: f.subprocess.run, f.time.sleep = run, sleep
+        return did
+    W = [dict(address='0x1', pid=1, title='agent', **{'class': 'foot'}), dict(address='0x2', pid=2, title='shell', **{'class': 'foot'}), dict(address='0x3', pid=3, title='chat', **{'class': 'chrome-web.whatsapp.com__-Default'})]
+    def test_return_only_where_claude_runs(self):
+        self.assertEqual(self.go(['--follow'], 'Los', self.W, '0x1', {1}), [('0x1', 'CTRL SHIFT', 'V'), ('0x1', '', 'Return'), 'Sent (agent)'])
+        self.assertEqual(self.go(['--follow'], 'Los', self.W, '0x2', {1}), [('0x2', 'CTRL SHIFT', 'V'), 'Pasted, not sent (shell)'])
+        self.assertEqual(self.go(['--follow'], 'Los', self.W, '0x3', {1, 3}), [('0x3', 'CTRL', 'V'), 'Pasted, not sent (chat)'])
+        self.assertEqual(self.go(['--follow'], 'Los', self.W, ''), ['Window not found'])
+    def test_by_name_from_anywhere(self):
+        for text in ('OM-Agent, wie ist der Status?', 'O.M. Agent wie ist der Status?', 'Ohm-Agent. Wie ist der Status?'):
+            self.assertEqual(self.go(['--follow', '--name', 'OM-Agent|Ohm Agent=0x1'], text, self.W, '0x3', {1}), [('focus', '0x1'), ('0x1', 'CTRL SHIFT', 'V'), ('0x1', '', 'Return'), ('focus', '0x3'), 'Sent (agent)'], text)
+        self.assertEqual(f.Handsfree(f.arguments(['--name', 'OM-Agent=0x1'])).addressed('Der OM-Agent ist gut'), (None, 'Der OM-Agent ist gut'))
+    def test_one_window_as_before(self):
+        self.assertEqual(self.go(['--window', '0x2'], 'Los', self.W, '0x3'), [('focus', '0x2'), ('0x2', 'CTRL SHIFT', 'V'), ('0x2', '', 'Return'), ('focus', '0x3'), 'Sent'])
+
 class Mute(unittest.TestCase):
     def test_microphone_is_closed_and_opened_again(self):
         with tempfile.TemporaryDirectory() as d:                    # a pw-record that counts its starts and gives quiet noise
