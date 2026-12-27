@@ -14,6 +14,7 @@ It understands many languages and finds out by itself which one you speak.
 
 - switch it off when others are around ("Computer, microphone off"),
 - let the agent keep its own confirmations for risky commands,
+- say nothing to it while the agent shows a question with choices. The tool pastes your sentence and presses Return, and Return may simply take the highlighted choice, even if you said no. Answer such questions on the keyboard,
 - remember that speech recognition gets words wrong. What was heard is sent without asking you first; with `--no-return` it is only pasted and you press Return yourself.
 
 ## What you need
