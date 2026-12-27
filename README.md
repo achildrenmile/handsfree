@@ -1,4 +1,4 @@
-# freisprechen
+# handsfree
 
 Talk to one terminal window hands-free, for example to [Claude Code](https://claude.com/claude-code). No key to press: say the wake word, say your sentence, stop talking.
 
@@ -6,7 +6,7 @@ Talk to one terminal window hands-free, for example to [Claude Code](https://cla
 
 A pause of 1.5 seconds later the sentence stands in the window and is sent. Speech is recognised on your own computer by [whisper.cpp](https://github.com/ggml-org/whisper.cpp).
 
-*Freisprechen* is German for hands-free talking.
+It understands many languages and finds out by itself which one you speak.
 
 ## Before you use it
 
@@ -23,25 +23,25 @@ A pause of 1.5 seconds later the sentence stands in the window and is sent. Spee
 - `whisper-cli` from whisper.cpp and one of its models. A graphics card is a good idea: a Radeon RX 6900 XT needs about 1.3 s for 10 s of speech with `large-v3-turbo` (q5_0).
 - a terminal that pastes with Ctrl+Shift+V
 
-Tested on one computer only: Omarchy 4.6, Hyprland 0.57 with a Lua configuration, foot, German speech, a DJI Mic 3 over Bluetooth. The call for Hyprland without Lua is in the code but was never tried.
+Tested on one computer only: Omarchy 4.6, Hyprland 0.57 with a Lua configuration, foot, a DJI Mic 3 over Bluetooth. A real voice was tried in German only; English was tested with recordings, other languages not at all. The call for Hyprland without Lua is in the code but was never tried.
 
 ## Install
 
 ```bash
-git clone https://github.com/achildrenmile/freisprechen
-ln -s "$PWD/freisprechen/freisprechen" ~/.local/bin/
+git clone https://github.com/achildrenmile/handsfree
+ln -s "$PWD/handsfree/handsfree" ~/.local/bin/
 
-export FREISPRECHEN_MODEL=~/whisper.cpp/models/ggml-large-v3-turbo-q5_0.bin
-export FREISPRECHEN_WHISPER=~/whisper.cpp/build/bin/whisper-cli   # if it is not on your PATH
-export FREISPRECHEN_LANG=en                                       # default: de
+export HANDSFREE_MODEL=~/whisper.cpp/models/ggml-large-v3-turbo-q5_0.bin
+export HANDSFREE_WHISPER=~/whisper.cpp/build/bin/whisper-cli     # if it is not on your PATH
+export HANDSFREE_LANG=en,de                                   # the languages you speak, default: auto
 ```
 
 ## Use
 
 ```bash
-freisprechen                         # for the window that is active right now
-freisprechen --window 0x561c4bd466d0 # for another one, address from: hyprctl clients
-freisprechen --dry                   # only print what would be sent, good for a first try
+handsfree                         # for the window that is active right now
+handsfree --window 0x561c4bd466d0 # for another one, address from: hyprctl clients
+handsfree --dry                   # only print what would be sent, good for a first try
 ```
 
 | You say | What happens |
@@ -49,16 +49,35 @@ freisprechen --dry                   # only print what would be sent, good for a
 | "Computer, open the list" | "Open the list" is sent |
 | "Computer", then within ten seconds "open the list" | the same |
 | anything without the wake word | dropped |
-| "Computer, microphone off" (German: "Computer, Mikrofon aus") | the program ends |
+| "Computer, microphone off" | the program ends |
 
 | Option | |
 |---|---|
-| `--wake Alfred` | another wake word; long, clear words work best |
+| `--lang de,en` | the languages you speak, see below |
+| `--wake Alfred` | another wake word, or several: `Computer,Ordinateur`; long, clear words work best |
+| `--stop "ugasni mikrofon"` | one more phrase that ends the program |
+| `--ui fr` | language of the messages: en, de, it, fr, es; default: that of your desktop |
 | `--pause 2.5` | more time to think inside a sentence |
 | `--no-return` | paste only |
 | `--device 1` | which graphics card whisper.cpp uses |
 
+Every option for the voice can also be set in the environment: `HANDSFREE_LANG`, `HANDSFREE_WAKE`, `HANDSFREE_STOP`, `HANDSFREE_UI`, `HANDSFREE_DEVICE`.
+
 If you are working in another window, the target window comes to the front for about a second and you are taken back. Wayland gives the clipboard only to the active window, so there is no way around it.
+
+## Languages
+
+| `--lang` | |
+|---|---|
+| `auto` (default) | any language Whisper knows, recognised for each sentence |
+| `de,en` | recognised for each sentence, but only these count. **The best choice if you speak two or three languages.** |
+| `en` | always this one, a little faster |
+
+Short sentences are easily taken for another language: in a test, a second of German came out as Portuguese. With a list, such a sentence is heard once more in the language you spoke last.
+
+You can end the program in English, German, Italian, French and Spanish, whatever `--lang` says: "microphone off", "Mikrofon aus", "spegni il microfono", "coupe le micro", "apaga el micrófono". For other languages use `--stop`. The model has to know your language: those with `.en` in the name only know English.
+
+To add a language for the messages, copy a line in `TEXT` at the top of the script. Corrections by native speakers are welcome, the Italian, French and Spanish texts were not checked by one.
 
 ## What happens to the sound
 

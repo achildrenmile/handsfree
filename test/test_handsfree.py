@@ -1,10 +1,10 @@
 """python3 -m unittest discover test      needs no microphone, no Whisper and no Hyprland."""
 import array, importlib.machinery, importlib.util, math, os, random, subprocess, sys, tempfile, unittest, wave
 from pathlib import Path
-SCRIPT = Path(__file__).resolve().parent.parent / 'freisprechen'
+SCRIPT = Path(__file__).resolve().parent.parent / 'handsfree'
 sys.dont_write_bytecode = True
-loader = importlib.machinery.SourceFileLoader('freisprechen', str(SCRIPT))
-f = importlib.util.module_from_spec(importlib.util.spec_from_loader('freisprechen', loader)); loader.exec_module(f)
+loader = importlib.machinery.SourceFileLoader('handsfree', str(SCRIPT))
+f = importlib.util.module_from_spec(importlib.util.spec_from_loader('handsfree', loader)); loader.exec_module(f)
 
 def sound(path, parts):
     """parts: (seconds, loud). Quiet noise, or a tone in it."""
@@ -25,13 +25,32 @@ class Understand(unittest.TestCase):
         self.assertEqual(self.h.understand('Computer.')[0], 'more')
         self.assertEqual(self.h.understand('funktionierst du?', follow=True), ('send', 'Funktionierst du?'))
         self.assertEqual(self.h.understand('', follow=True)[0], 'drop')
-    def test_stop(self):
-        self.assertEqual(self.h.understand('Computer, Mikrofon aus.')[0], 'stop')
+    def test_stop_in_every_language(self):
+        for x in ('Mikrofon aus.', 'microphone off', 'spegni il microfono', 'coupe le micro !', 'apaga el micrófono'):
+            self.assertEqual(self.h.understand('Computer, ' + x)[0], 'stop', x)
         self.assertEqual(self.h.understand('Computer, ist das Mikrofon aus?')[0], 'send')
-        self.assertEqual(f.Handsfree(f.arguments(['--lang', 'en'])).understand('Computer, microphone off.')[0], 'stop')
-    def test_other_wake_word(self):
-        h = f.Handsfree(f.arguments(['--wake', 'Alfred']))
-        self.assertEqual(h.understand('Alfred, guten Morgen'), ('send', 'Guten Morgen')); self.assertEqual(h.understand('Computer, guten Morgen')[0], 'drop')
+        self.assertEqual(f.Handsfree(f.arguments(['--stop', 'ugasni mikrofon'])).understand('Computer, ugasni mikrofon.')[0], 'stop')
+    def test_other_wake_words(self):
+        h = f.Handsfree(f.arguments(['--wake', 'Alfred, Ordinateur']))
+        self.assertEqual(h.understand('Alfred, guten Morgen'), ('send', 'Guten Morgen')); self.assertEqual(h.understand('Ordinateur, ouvre la liste'), ('send', 'Ouvre la liste'))
+        self.assertEqual(h.understand('Computer, guten Morgen')[0], 'drop')
+    def test_messages(self):
+        for lang, t in f.TEXT.items(): self.assertEqual(set(t), set(f.TEXT['en']), lang); self.assertIn('{w}', t['how'])
+        self.assertEqual(f.Handsfree(f.arguments(['--ui', 'fr'])).t['sent'], 'Envoyé'); self.assertEqual(f.Handsfree(f.arguments(['--ui', 'xx'])).t['sent'], 'Sent')
+
+class Languages(unittest.TestCase):
+    def ask(self, lang, heard, times=1):
+        h = f.Handsfree(f.arguments(['--lang', lang])); asked = []
+        def whisper(path, l): asked.append(l); return ('Computer, x', heard if l == 'auto' else l)
+        h.whisper = whisper
+        for _ in range(times): h.text_of(b'\0\0' * 100)
+        return asked, h
+    def test_one(self): self.assertEqual(self.ask('de', 'pt')[0], ['de'])
+    def test_any(self): self.assertEqual(self.ask('auto', 'pt')[0], ['auto'])
+    def test_list(self): self.assertEqual(self.ask('de,en', 'en')[0], ['auto'])
+    def test_not_in_the_list_is_heard_again_in_the_last_language(self):
+        asked, h = self.ask('de,en', 'pt'); self.assertEqual(asked, ['auto', 'de'])
+        h.last = 'en'; h.text_of(b'\0\0' * 100); self.assertEqual(asked[-1], 'en')
 
 class Sound(unittest.TestCase):
     def cut(self, parts):
@@ -43,11 +62,16 @@ class Sound(unittest.TestCase):
     def test_silence_and_clicks_are_ignored(self):
         self.assertEqual(self.cut([(4, 0)]), []); self.assertEqual(self.cut([(1, 0), (0.05, 1), (3, 0)]), [])
 
+FAKE = '''#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = -of ] && out=$2; shift; done
+echo '{"result":{"language":"de"},"transcription":[{"text":" Computer, wie ist der Status?"}]}' > "$out.json"
+'''
+
 class Whole(unittest.TestCase):
     def test_nothing_is_kept(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d); run = d / 'run'; run.mkdir(); sound(d / 's.wav', [(1, 0), (1, 1), (2, 0)]); (d / 'model').touch()
-            fake = d / 'whisper-cli'; fake.write_text('#!/bin/sh\necho " Computer, wie ist der Status?"\n'); fake.chmod(0o755)
+            fake = d / 'whisper-cli'; fake.write_text(FAKE); fake.chmod(0o755)
             r = subprocess.run([sys.executable, SCRIPT, '--dry', '--wav', d / 's.wav', '--model', d / 'model', '--whisper', fake],
                                capture_output=True, text=True, env={**os.environ, 'XDG_RUNTIME_DIR': str(run)})
             self.assertEqual(r.returncode, 0, r.stderr); self.assertIn('-> Wie ist der Status?', r.stdout); self.assertEqual(list(run.iterdir()), [])
