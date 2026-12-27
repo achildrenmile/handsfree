@@ -4,7 +4,7 @@
 A sentence that starts with the wake word is turned into text by whisper.cpp, pasted into one window and sent with
 Return. Everything else is dropped. No recording is kept and nothing leaves the computer.
 """
-import argparse, array, collections, json, math, os, re, shutil, subprocess, sys, tempfile, time, wave
+import argparse, array, collections, itertools, json, math, os, re, shutil, subprocess, sys, tempfile, time, wave
 from operator import mul
 
 RATE, FRAME = 16000, 480            # 30 ms of sound
@@ -55,9 +55,9 @@ class Handsfree:
         self.a, self.t = a, TEXT.get(a.ui or desk[:2].lower(), TEXT['en'])
         self.langs = [] if a.lang == 'auto' else [x.lower() for x in listed(a.lang)]; self.last = self.langs[0] if self.langs else ''
         self.words = listed(a.wake) or ['Computer']
-        self.wake = re.compile(rf'^\W*(?:(?:{GREET})\W+)?(?:{"|".join(map(re.escape, self.words))})\b[\s,.:;!?–-]*', re.I)
+        self.wake = re.compile(rf'(?:^|(?<=[.!?…]))\W*(?:(?:{GREET})\W+)?(?:{"|".join(map(re.escape, self.words))})\b[\s,.:;!?–-]*', re.I)
         self.stop = re.compile(rf'^\W*(?:{"|".join(STOP + [re.escape(x) for x in listed(a.stop)])})\W*$', re.I)
-        self.window = a.window
+        self.window, self.levels = a.window, ''
 
     # --- the desktop
 
@@ -121,7 +121,7 @@ class Handsfree:
             if len(self.langs) == 1: return self.whisper(path, self.langs[0])[0]
             text, lang = self.whisper(path, 'auto')
             if self.langs and lang not in self.langs: text, lang = self.whisper(path, self.last)
-            elif self.wake.match(text): self.last = lang
+            elif self.wake.search(text): self.last = lang
             return text
 
     def frames(self):
@@ -138,17 +138,21 @@ class Handsfree:
 
     def sentences(self):
         """Cuts the sound where somebody speaks: louder than the room for three frames, until a pause."""
-        before, talk, quiet, loud, floor = collections.deque(maxlen=14), [], 0, 0, None
+        before, talk, quiet, loud, floor, peak = collections.deque(maxlen=14), [], 0, 0, 0, 0
+        room = collections.deque(maxlen=500)   # loudness of the last 15 s
         def done(): return b''.join(talk), (len(talk) - quiet) * FRAME / RATE
+        tick = itertools.count()
         for b in self.frames():
             s = array.array('h', b); db = 10 * math.log10(sum(map(mul, s, s)) / FRAME + 1)
-            floor = db if floor is None or db < floor else floor + 0.01   # follows the room slowly
+            if db > 1: room.append(db)             # a microphone that starts gives true silence for a moment, which is no room
+            if len(room) < 10: continue
+            if len(room) % 10 == 0 or not floor or len(room) == room.maxlen and next(tick) % 10 == 0: floor = sorted(room)[len(room) // 10]
             on = db > max(floor + MARGIN, LEAST)
             if not talk:
                 before.append(b); loud = loud + 1 if on else 0
-                if loud >= 3: talk, quiet = list(before), 0
+                if loud >= 3: talk, quiet, peak = list(before), 0, db
                 continue
-            talk.append(b); quiet = 0 if on else quiet + 1
+            talk.append(b); quiet = 0 if on else quiet + 1; peak = max(peak, db); self.levels = f'room {floor:.0f} dB, voice {peak:.0f} dB'
             if quiet * FRAME / RATE < self.a.pause and len(talk) * FRAME / RATE < LONGEST: continue
             pcm, length = done(); talk, loud = [], 0; before.clear()
             if length >= SHORTEST: yield pcm, length
@@ -156,7 +160,7 @@ class Handsfree:
 
     def understand(self, text, follow=False):
         """What to do with a sentence: ('drop' | 'more' | 'stop' | 'send', text)."""
-        m = self.wake.match(text)
+        m = self.wake.search(text)   # also after other sentences, if there was no pause between them
         if not m and not follow: return 'drop', ''
         rest = (text[m.end():] if m else text).strip()
         if not rest: return 'more' if m else 'drop', ''
@@ -168,7 +172,7 @@ class Handsfree:
         for pcm, length in self.sentences():
             follow, until = time.time() < until, 0
             what, text = self.understand(self.text_of(pcm), follow)
-            if what == 'drop': print(time.strftime('%H:%M:%S'), f'no wake word, dropped ({length:.0f} s)', flush=True)
+            if what == 'drop': print(time.strftime('%H:%M:%S'), f'no wake word, dropped ({length:.0f} s, {self.levels})', flush=True)
             elif what == 'more': until = time.time() + FOLLOW; self.say(self.t['yes'], self.t['go'])
             elif what == 'stop': self.say(self.t['off']); return
             else: self.send(text)

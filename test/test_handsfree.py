@@ -6,11 +6,11 @@ sys.dont_write_bytecode = True
 loader = importlib.machinery.SourceFileLoader('handsfree', str(SCRIPT))
 f = importlib.util.module_from_spec(importlib.util.spec_from_loader('handsfree', loader)); loader.exec_module(f)
 
-def sound(path, parts):
-    """parts: (seconds, loud). Quiet noise, or a tone in it."""
+def sound(path, parts, noise=12):
+    """parts: (seconds, loud). Quiet noise, or a tone in it; loud None: true silence, as from a microphone that just starts."""
     r, data = random.Random(1), array.array('h')
     for seconds, loud in parts:
-        for i in range(int(seconds * f.RATE)): data.append(int(r.gauss(0, 12) + (4000 * math.sin(i * 0.15) if loud else 0)))
+        for i in range(int(seconds * f.RATE)): data.append(0 if loud is None else int(r.gauss(0, noise) + (4000 * math.sin(i * 0.15) if loud else 0)))
     with wave.open(str(path), 'wb') as w: w.setnchannels(1); w.setsampwidth(2); w.setframerate(f.RATE); w.writeframes(data.tobytes())
 
 class Understand(unittest.TestCase):
@@ -18,6 +18,8 @@ class Understand(unittest.TestCase):
     def test_wake_word(self):
         self.assertEqual(self.h.understand('Computer, wie ist der Status?'), ('send', 'Wie ist der Status?'))
         self.assertEqual(self.h.understand('Hey Computer. öffne die Liste'), ('send', 'Öffne die Liste'))
+    def test_wake_word_after_other_sentences(self):
+        self.assertEqual(self.h.understand('Das passt so. Computer, wie ist der Status?'), ('send', 'Wie ist der Status?'))
     def test_without_wake_word_nothing_is_sent(self):
         for t in ('Wie ist der Status?', 'Mein Computer ist langsam.', 'Computerspiele sind toll.', 'Ja.', '', 'Mikrofon aus.'):
             self.assertEqual(self.h.understand(t)[0], 'drop', t)
@@ -53,12 +55,14 @@ class Languages(unittest.TestCase):
         h.last = 'en'; h.text_of(b'\0\0' * 100); self.assertEqual(asked[-1], 'en')
 
 class Sound(unittest.TestCase):
-    def cut(self, parts):
+    def cut(self, parts, noise=12):
         with tempfile.TemporaryDirectory() as d:
-            sound(Path(d) / 's.wav', parts)
+            sound(Path(d) / 's.wav', parts, noise)
             return [round(n, 1) for _, n in f.Handsfree(f.arguments(['--wav', f'{d}/s.wav'])).sentences()]
     def test_pause_ends_a_sentence(self): self.assertEqual(len(self.cut([(1, 0), (2, 1), (2, 0), (1, 1), (2, 0)])), 2)
     def test_short_pause_does_not(self): self.assertEqual(len(self.cut([(1, 0), (1, 1), (0.8, 0), (1, 1), (2, 0)])), 1)
+    def test_noisy_room_after_true_silence(self):
+        self.assertEqual(self.cut([(1, None), (12, 0)], 45), []); self.assertEqual(len(self.cut([(1, None), (5, 0), (2, 1), (2, 0), (2, 1), (3, 0)], 45)), 2)
     def test_silence_and_clicks_are_ignored(self):
         self.assertEqual(self.cut([(4, 0)]), []); self.assertEqual(self.cut([(1, 0), (0.05, 1), (3, 0)]), [])
 
