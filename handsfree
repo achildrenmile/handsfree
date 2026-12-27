@@ -4,11 +4,11 @@
 A sentence that starts with the wake word is turned into text by whisper.cpp, pasted into one window and sent with
 Return. Everything else is dropped. No recording is kept and nothing leaves the computer.
 """
-import argparse, array, collections, itertools, json, math, os, re, shutil, subprocess, sys, tempfile, time, wave
+import argparse, array, collections, itertools, json, math, os, re, shutil, socket, subprocess, sys, tempfile, time, wave
 from operator import mul
 
 RATE, FRAME = 16000, 480            # 30 ms of sound
-SHORTEST, LONGEST = 0.35, 120       # seconds of speech
+SHORTEST, LONGEST = 0.25, 120       # seconds of speech
 FOLLOW = 10                         # seconds to go on after the wake word alone
 MARGIN, LEAST = 12, 22              # dB over the noise of the room, and the least that counts as speech
 
@@ -44,10 +44,30 @@ def arguments(argv=None):
     p.add_argument('--stop', default=env('HANDSFREE_STOP', ''), help='more phrases that end the program, separated by commas (or HANDSFREE_STOP)')
     p.add_argument('--ui', default=env('HANDSFREE_UI', ''), help=f'language of the messages: {", ".join(TEXT)} (or HANDSFREE_UI; default: that of the desktop)')
     p.add_argument('--pause', type=float, default=1.5, help='seconds of silence that end a sentence (default: 1.5)')
+    p.add_argument('--no-wave', action='store_true', help='no display at the top right (needs Quickshell, qs)')
     p.add_argument('--no-return', action='store_true', help='only paste, do not press Return')
     p.add_argument('--dry', action='store_true', help='only print what would be sent')
     p.add_argument('--wav', default='', help='read a 16 kHz mono 16 bit WAV file instead of the microphone, for tests')
     return p.parse_args(argv)
+
+class Wave:
+    """The display at the top right, see wave.qml. Without Quickshell everything here does nothing."""
+    def __init__(self, on):
+        self.link = self.app = None; qml = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'wave.qml')
+        if not on or not shutil.which('qs') or not os.path.exists(qml): return
+        path = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir(), f'handsfree-{os.getpid()}.sock')
+        self.app = subprocess.Popen(['qs', '-p', qml], env={**os.environ, 'HANDSFREE_SOCKET': path}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(50):
+            try: self.link = socket.socket(socket.AF_UNIX); self.link.connect(path); self.link.settimeout(0.05); return
+            except OSError: self.link = None; time.sleep(0.1)
+        self.close()
+    def tell(self, **what):
+        if not self.link: return
+        try: self.link.sendall((json.dumps(what) + '\n').encode())
+        except OSError: self.link = None
+    def close(self):
+        if self.link: self.link.close(); self.link = None
+        if self.app: self.app.terminate(); self.app = None
 
 class Handsfree:
     def __init__(self, a):
@@ -57,13 +77,14 @@ class Handsfree:
         self.words = listed(a.wake) or ['Computer']
         self.wake = re.compile(rf'(?:^|(?<=[.!?…]))\W*(?:(?:{GREET})\W+)?(?:{"|".join(map(re.escape, self.words))})\b[\s,.:;!?–-]*', re.I)
         self.stop = re.compile(rf'^\W*(?:{"|".join(STOP + [re.escape(x) for x in listed(a.stop)])})\W*$', re.I)
-        self.window, self.levels = a.window, ''
+        self.window, self.levels, self.wave = a.window, '', Wave(False)
 
     # --- the desktop
 
-    def say(self, title, text=''):
+    def say(self, title, text='', state='note'):
         print(time.strftime('%H:%M:%S'), title, text, flush=True)
-        if not self.a.dry and shutil.which('notify-send'):
+        if self.wave.link: self.wave.tell(state=state, text=f'{title}: {text}' if text else title)
+        elif not self.a.dry and shutil.which('notify-send'):
             subprocess.run(['notify-send', '-a', 'handsfree', '-t', '2500', title, text[:200]], check=False)
 
     @staticmethod
@@ -88,7 +109,7 @@ class Handsfree:
 
     def send(self, text):
         """A program only gets the clipboard while its window is active, so bring it to the front, paste, and go back."""
-        if self.a.dry: self.say('->', text); return
+        if self.a.dry: self.say('->', text, 'sent'); return
         if not self.exists(): self.say(self.t['gone']); sys.exit(1)
         back, old = self.active(), subprocess.run(['wl-paste', '-n'], capture_output=True).stdout
         if back != self.window: self.focus(self.window); time.sleep(0.3)
@@ -100,7 +121,7 @@ class Handsfree:
             self.key('', 'Return'); time.sleep(0.2)
         if old: subprocess.run(['wl-copy'], input=old, check=False)
         if back and back != self.window: self.focus(back)
-        self.say(self.t['sent'], text)
+        self.say(self.t['sent'], text, 'sent')
 
     # --- the sound
 
@@ -140,8 +161,8 @@ class Handsfree:
         """Cuts the sound where somebody speaks: louder than the room for three frames, until a pause."""
         before, talk, quiet, loud, floor, peak = collections.deque(maxlen=14), [], 0, 0, 0, 0
         room = collections.deque(maxlen=500)   # loudness of the last 15 s
-        def done(): return b''.join(talk), (len(talk) - quiet) * FRAME / RATE
-        tick = itertools.count()
+        def done(): return b''.join(talk), (len(talk) - quiet - lead) * FRAME / RATE   # without the moment before the speech
+        tick, shown, lead = itertools.count(), False, 0
         for b in self.frames():
             s = array.array('h', b); db = 10 * math.log10(sum(map(mul, s, s)) / FRAME + 1)
             if db > 1: room.append(db)             # a microphone that starts gives true silence for a moment, which is no room
@@ -150,12 +171,15 @@ class Handsfree:
             on = db > max(floor + MARGIN, LEAST)
             if not talk:
                 before.append(b); loud = loud + 1 if on else 0
-                if loud >= 3: talk, quiet, peak = list(before), 0, db
+                if loud >= 3: talk, quiet, peak, lead = list(before), 0, db, len(before) - 3
                 continue
             talk.append(b); quiet = 0 if on else quiet + 1; peak = max(peak, db); self.levels = f'room {floor:.0f} dB, voice {peak:.0f} dB'
+            if not shown and len(talk) - quiet > before.maxlen + 8: shown = True; self.wave.tell(state='listen')   # not for a click or a cough
+            if shown: self.wave.tell(level=round(max(0, db - floor - 4) / 42, 2))
             if quiet * FRAME / RATE < self.a.pause and len(talk) * FRAME / RATE < LONGEST: continue
-            pcm, length = done(); talk, loud = [], 0; before.clear()
+            pcm, length = done(); talk, loud = [], 0; before.clear(); shown = False
             if length >= SHORTEST: yield pcm, length
+            else: self.wave.tell(state='hide')
         if talk and done()[1] >= SHORTEST: yield done()
 
     def understand(self, text, follow=False):
@@ -170,10 +194,10 @@ class Handsfree:
     def run(self):
         self.say(self.t['listen'], self.t['how'].format(w=self.words[0])); until = 0
         for pcm, length in self.sentences():
-            follow, until = time.time() < until, 0
+            follow, until = time.time() < until, 0; self.wave.tell(state='think')
             what, text = self.understand(self.text_of(pcm), follow)
-            if what == 'drop': print(time.strftime('%H:%M:%S'), f'no wake word, dropped ({length:.0f} s, {self.levels})', flush=True)
-            elif what == 'more': until = time.time() + FOLLOW; self.say(self.t['yes'], self.t['go'])
+            if what == 'drop': self.wave.tell(state='hide'); print(time.strftime('%H:%M:%S'), f'no wake word, dropped ({length:.0f} s, {self.levels})', flush=True)
+            elif what == 'more': until = time.time() + FOLLOW; self.say(self.t['yes'], self.t['go'], 'more')
             elif what == 'stop': self.say(self.t['off']); return
             else: self.send(text)
 
@@ -188,7 +212,9 @@ def main():
     if not a.dry:
         h.window = h.window or h.active()
         if not h.exists(): sys.exit(f'window {h.window} not found')
+    h.wave = Wave(not a.no_wave)
     try: h.run()
     except KeyboardInterrupt: pass
+    finally: time.sleep(1.5 if h.wave.link else 0); h.wave.close()
 
 if __name__ == '__main__': main()

@@ -20,7 +20,7 @@ It understands many languages and finds out by itself which one you speak.
 ## What you need
 
 - Linux with [Hyprland](https://hypr.land) and PipeWire (`pw-record`)
-- `wl-clipboard`, Python 3.10 or newer (nothing from pip), `notify-send` if you want to see what was heard
+- `wl-clipboard`, Python 3.10 or newer (nothing from pip), [Quickshell](https://quickshell.org) (`qs`, comes with Omarchy) for the wave, or `notify-send` for plain notifications
 - `whisper-cli` from whisper.cpp and one of its models. A graphics card is a good idea: a Radeon RX 6900 XT needs about 1.3 s for 10 s of speech with `large-v3-turbo` (q5_0).
 - a terminal that pastes with Ctrl+Shift+V
 
@@ -60,6 +60,7 @@ handsfree --dry                   # only print what would be sent, good for a fi
 | `--ui fr` | language of the messages: en, de, it, fr, es; default: that of your desktop |
 | `--pause 2.5` | more time to think inside a sentence |
 | `--no-return` | paste only |
+| `--no-wave` | no display at the top right |
 | `--device 1` | which graphics card whisper.cpp uses |
 
 Every option for the voice can also be set in the environment: `HANDSFREE_LANG`, `HANDSFREE_WAKE`, `HANDSFREE_STOP`, `HANDSFREE_UI`, `HANDSFREE_DEVICE`.
@@ -84,7 +85,19 @@ To add a language for the messages, copy a line in `TEXT` at the top of the scri
 
 The program listens all the time, but only to the loudness. When somebody speaks, that piece goes to whisper.cpp as a file in memory (`XDG_RUNTIME_DIR`) and is deleted right after. Only then can the program tell whether it began with the wake word. Sentences without it are not shown, stored or sent. The program itself opens no network connection.
 
-Sentences that are sent are printed in the terminal where the program runs and appear in a notification.
+Sentences that are sent are printed in the terminal where the program runs.
+
+## The wave
+
+While somebody speaks, a small wave appears at the top right. It moves with the loudness, so you see that the microphone hears you. It appears for all speech, because the wake word is only known once Whisper has read the sentence:
+
+- white wave: it hears speech,
+- grey dots: Whisper is working,
+- green, with the sentence: sent,
+- blue: only the wake word was heard, go on speaking,
+- gone without a word: no wake word, dropped.
+
+It takes no clicks and no keyboard focus. Without Quickshell you get notifications instead.
 
 ## How it finds a sentence
 

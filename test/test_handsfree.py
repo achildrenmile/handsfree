@@ -40,6 +40,15 @@ class Understand(unittest.TestCase):
         for lang, t in f.TEXT.items(): self.assertEqual(set(t), set(f.TEXT['en']), lang); self.assertIn('{w}', t['how'])
         self.assertEqual(f.Handsfree(f.arguments(['--ui', 'fr'])).t['sent'], 'Envoyé'); self.assertEqual(f.Handsfree(f.arguments(['--ui', 'xx'])).t['sent'], 'Sent')
 
+class Display(unittest.TestCase):
+    def test_what_it_is_told(self):
+        with tempfile.TemporaryDirectory() as d:
+            sound(Path(d) / 's.wav', [(1, 0), (1.5, 1), (2, 0), (1.5, 1), (2, 0), (0.15, 1), (2, 0)]); told = []
+            h = f.Handsfree(f.arguments(['--dry', '--wav', f'{d}/s.wav'])); h.wave.tell = lambda **k: told.append(k); h.wave.link = True
+            heard = iter(['Nur ein Gespräch.', 'Computer, los']); h.text_of = lambda pcm: next(heard); h.run()
+            self.assertEqual([k['state'] for k in told if 'state' in k], ['note', 'listen', 'think', 'hide', 'listen', 'think', 'sent', 'hide'])
+            self.assertTrue(all(0 <= k['level'] for k in told if 'level' in k)); self.assertGreater(max(k.get('level', 0) for k in told), 0.5)
+
 class Languages(unittest.TestCase):
     def ask(self, lang, heard, times=1):
         h = f.Handsfree(f.arguments(['--lang', lang])); asked = []
@@ -76,7 +85,7 @@ class Whole(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d); run = d / 'run'; run.mkdir(); sound(d / 's.wav', [(1, 0), (1, 1), (2, 0)]); (d / 'model').touch()
             fake = d / 'whisper-cli'; fake.write_text(FAKE); fake.chmod(0o755)
-            r = subprocess.run([sys.executable, SCRIPT, '--dry', '--wav', d / 's.wav', '--model', d / 'model', '--whisper', fake],
+            r = subprocess.run([sys.executable, SCRIPT, '--dry', '--no-wave', '--wav', d / 's.wav', '--model', d / 'model', '--whisper', fake],
                                capture_output=True, text=True, env={**os.environ, 'XDG_RUNTIME_DIR': str(run)})
             self.assertEqual(r.returncode, 0, r.stderr); self.assertIn('-> Wie ist der Status?', r.stdout); self.assertEqual(list(run.iterdir()), [])
 
