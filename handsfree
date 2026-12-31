@@ -4,26 +4,27 @@
 A sentence that starts with the wake word is turned into text by whisper.cpp, pasted into one window and sent with
 Return. Everything else is dropped. No recording is kept and nothing leaves the computer.
 """
-import argparse, array, collections, itertools, json, math, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, wave
+import argparse, array, collections, itertools, json, math, os, re, select, shutil, signal, socket, subprocess, sys, tempfile, time, wave
 from operator import mul
 
 RATE, FRAME = 16000, 480            # 30 ms of sound
 SHORTEST, LONGEST = 0.25, 120       # seconds of speech
 GO_ON = 10                          # seconds to go on after the wake word alone
+STALL = 3                           # seconds without sound data after which the microphone counts as gone
 TERMINALS = re.compile(r'foot|kitty|alacritty|ghostty|wezterm|konsole|xterm|org\.gnome\.(terminal|console|ptyxis)', re.I)   # window classes
 MARGIN, LEAST = 12, 22              # dB over the noise of the room, and the least that counts as speech
 
 # What the program says on the screen. One entry per language; a missing one falls back to English.
 TEXT = {
-    'en': dict(listen='Listening', how='Start with "{w}". To end: "{w}, microphone off".', yes='Yes?', go='Go on.', sent='Sent', pasted='Pasted, not sent', mute='Muted', off='Microphone off',
+    'en': dict(listen='Listening', how='Start with "{w}". To end: "{w}, microphone off".', yes='Yes?', go='Go on.', sent='Sent', pasted='Pasted, not sent', mute='Muted', off='Microphone off', nomic='No microphone', plug='Switch it on, connect it or plug it in. I am waiting.',
                gone='Window not found', front='Not sent: the window did not come to the front', changed='Not sent off: another window became active'),
-    'de': dict(listen='Ich höre zu', how='Beginne mit „{w}“. Ende: „{w}, Mikrofon aus“.', yes='Ja?', go='Sprich weiter.', sent='Gesendet', pasted='Eingefügt, nicht abgeschickt', mute='Stumm', off='Mikrofon aus',
+    'de': dict(listen='Ich höre zu', how='Beginne mit „{w}“. Ende: „{w}, Mikrofon aus“.', yes='Ja?', go='Sprich weiter.', sent='Gesendet', pasted='Eingefügt, nicht abgeschickt', mute='Stumm', off='Mikrofon aus', nomic='Kein Mikrofon', plug='Bitte einschalten, verbinden oder anstecken. Ich warte.',
                gone='Fenster nicht gefunden', front='Nicht gesendet: Das Fenster ließ sich nicht nach vorne holen', changed='Nicht abgeschickt: Das Fenster hat gewechselt'),
-    'it': dict(listen='In ascolto', how='Inizia con "{w}". Per finire: "{w}, spegni il microfono".', yes='Sì?', go='Continua.', sent='Inviato', pasted='Incollato, non inviato', mute='Muto', off='Microfono spento',
+    'it': dict(listen='In ascolto', how='Inizia con "{w}". Per finire: "{w}, spegni il microfono".', yes='Sì?', go='Continua.', sent='Inviato', pasted='Incollato, non inviato', mute='Muto', off='Microfono spento', nomic='Nessun microfono', plug='Accendilo, connettilo o collegalo. Resto in attesa.',
                gone='Finestra non trovata', front='Non inviato: la finestra non è venuta in primo piano', changed='Non inviato: la finestra attiva è cambiata'),
-    'fr': dict(listen='À l’écoute', how='Commencez par « {w} ». Pour finir : « {w}, coupe le micro ».', yes='Oui ?', go='Continuez.', sent='Envoyé', pasted='Collé, non envoyé', mute='Muet', off='Micro coupé',
+    'fr': dict(listen='À l’écoute', how='Commencez par « {w} ». Pour finir : « {w}, coupe le micro ».', yes='Oui ?', go='Continuez.', sent='Envoyé', pasted='Collé, non envoyé', mute='Muet', off='Micro coupé', nomic='Pas de micro', plug='Allumez-le, connectez-le ou branchez-le. J’attends.',
                gone='Fenêtre introuvable', front='Non envoyé : la fenêtre n’est pas passée au premier plan', changed='Non envoyé : la fenêtre active a changé'),
-    'es': dict(listen='Escuchando', how='Empieza con «{w}». Para terminar: «{w}, apaga el micrófono».', yes='¿Sí?', go='Continúa.', sent='Enviado', pasted='Pegado, no enviado', mute='Silencio', off='Micrófono apagado',
+    'es': dict(listen='Escuchando', how='Empieza con «{w}». Para terminar: «{w}, apaga el micrófono».', yes='¿Sí?', go='Continúa.', sent='Enviado', pasted='Pegado, no enviado', mute='Silencio', off='Micrófono apagado', nomic='No hay micrófono', plug='Enciéndelo, conéctalo o enchúfalo. Espero.',
                gone='Ventana no encontrada', front='No enviado: la ventana no pasó al frente', changed='No enviado: la ventana activa cambió'),
 }
 # "<wake word>, ..." that ends the program. All of them always work, whatever language was recognised; --stop adds more.
@@ -41,7 +42,7 @@ def arguments(argv=None):
     p.add_argument('--window', default='', help='Hyprland address of the window, 0x...; default: the window that is active at the start')
     p.add_argument('--follow', action='store_true', help='send each sentence to the window that is active when you start to speak; Return is only pressed in terminals where a program of --return-in runs')
     p.add_argument('--return-in', default=env('HANDSFREE_RETURN_IN', 'claude'), help='with --follow: programs that get Return, separated by commas (or HANDSFREE_RETURN_IN; default: claude)')
-    p.add_argument('--name', action='append', default=[], metavar='NAME=0x...', help='"<wake word>, NAME, ..." goes to this window from anywhere; other spellings as "Anna|Hanna=0x..."; may be given several times')
+    p.add_argument('--name', action='append', default=[], metavar='NAME=WINDOW', help='"<wake word>, NAME, ..." goes to this window from anywhere; other spellings as "Anna|Hanna=0x..."; instead of the address a part of the window title; may be given several times')
     p.add_argument('--model', default=env('HANDSFREE_MODEL', ''), help='ggml model of whisper.cpp (or HANDSFREE_MODEL)')
     p.add_argument('--whisper', default=env('HANDSFREE_WHISPER', 'whisper-cli'), help='path of whisper-cli (or HANDSFREE_WHISPER)')
     p.add_argument('--device', default=env('HANDSFREE_DEVICE', ''), help='graphics card for whisper-cli -dev, 0, 1, ... (or HANDSFREE_DEVICE)')
@@ -103,6 +104,10 @@ class Handsfree:
 
     def active(self): return (self.hypr('activewindow') or {}).get('address')
     def find(self, address): return next((c for c in self.hypr('clients') or [] if c['address'] == address), None)
+    def named(self, window):
+        """The address for a window of --name, which may also be a part of its title."""
+        if re.fullmatch(r'0x[0-9a-fA-F]+', window): return window
+        return next((c['address'] for c in self.hypr('clients') or [] if window.lower() in c['title'].lower()), '')
     def exists(self): return bool(self.find(self.window))
 
     @staticmethod
@@ -149,7 +154,7 @@ class Handsfree:
         """A program only gets the clipboard while its window is active, so bring it to the front, paste, and go back."""
         named, text = self.addressed(text)
         if self.a.dry: self.say('->', text, 'sent'); return
-        if named: self.window = named
+        if named: self.window = self.named(named)
         w = self.find(self.window)
         if not w:
             self.say(self.t['gone'])
@@ -199,19 +204,47 @@ class Handsfree:
                 data = w.readframes(w.getnframes())
             for i in range(0, len(data) - FRAME * 2 + 1, FRAME * 2): yield data[i:i + FRAME * 2]
             return
+        told, tries = False, 0              # told: the display says that there is no microphone
         while True:
-            mic = subprocess.Popen(['pw-record', '--rate', str(RATE), '--channels', '1', '--format', 's16', '--raw', '-'], stdout=subprocess.PIPE)
-            try:
-                while not self.muted and len(b := mic.stdout.read(FRAME * 2)) == FRAME * 2: yield b
-            finally:
-                mic.stdout.close(); mic.terminate()      # closed first: with a full pipe pw-record would never end
-                try: mic.wait(2)
-                except subprocess.TimeoutExpired: mic.kill(); mic.wait()
-            if not self.muted: return
-            yield None                          # forget the half sentence; the microphone is closed from here on
-            self.say(self.t['mute'], state='mute')
-            while self.muted: time.sleep(0.2)
-            self.say(self.t['listen'])
+            if self.muted:
+                self.say(self.t['mute'], state='mute'); told = False
+                while self.muted: time.sleep(0.2)
+                self.say(self.t['listen'])
+            there = self.has_mic()
+            if there:
+                tries += 1
+                for b in self.record():
+                    tries = 0
+                    if told: told = False; self.say(self.t['listen'])
+                    yield b
+                yield None                  # forget the half sentence; the microphone is closed from here on
+                if self.muted: continue
+            if (not there or tries >= 3) and not told: told = True; self.say(self.t['nomic'], self.t['plug'], 'nomic')
+            wait = time.time() + (1 if there else 2)
+            while not self.muted and time.time() < wait: time.sleep(0.2)
+
+    @staticmethod
+    def has_mic():
+        """Does PipeWire know a microphone? Without pw-dump there is no way to tell, so yes."""
+        try: nodes = json.loads(subprocess.run(['pw-dump'], capture_output=True, timeout=5).stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired): return True
+        return any(((n.get('info') or {}).get('props') or {}).get('media.class') in ('Audio/Source', 'Audio/Source/Virtual', 'Audio/Duplex') for n in nodes)
+
+    def record(self):
+        """The sound of the microphone in frames, until it is muted or gone. A stream without a microphone may end, stop or go on with zeros."""
+        mic = subprocess.Popen(['pw-record', '--rate', str(RATE), '--channels', '1', '--format', 's16', '--raw', '-'], stdout=subprocess.PIPE, bufsize=0)
+        data, zeros, size = b'', 0, FRAME * 2
+        try:
+            while not self.muted and select.select([mic.stdout], [], [], STALL)[0] and (new := os.read(mic.stdout.fileno(), 8192)):
+                data += new
+                while len(data) >= size and not self.muted:
+                    b, data = data[:size], data[size:]; zeros = 0 if any(b) else zeros + 1
+                    if zeros and zeros % (STALL * RATE // FRAME) == 0 and not self.has_mic(): return
+                    yield b
+        finally:
+            mic.stdout.close(); mic.terminate()      # closed first: with a full pipe pw-record would never end
+            try: mic.wait(2)
+            except subprocess.TimeoutExpired: mic.kill(); mic.wait()
 
     def sentences(self):
         """Cuts the sound where somebody speaks: louder than the room for three frames, until a pause."""

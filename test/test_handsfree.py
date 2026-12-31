@@ -13,6 +13,11 @@ def sound(path, parts, noise=12):
         for i in range(int(seconds * f.RATE)): data.append(0 if loud is None else int(r.gauss(0, noise) + (4000 * math.sin(i * 0.15) if loud else 0)))
     with wave.open(str(path), 'wb') as w: w.setnchannels(1); w.setsampwidth(2); w.setframerate(f.RATE); w.writeframes(data.tobytes())
 
+def fake_dump(d, mic):
+    """a pw-dump that knows a microphone or only a loudspeaker"""
+    p = Path(d, 'pw-dump.new'); p.write_text('#!/bin/sh\necho \'[{"info": null}, {"info": {"props": {"media.class": "Audio/%s"}}}]\'\n' % ('Source' if mic else 'Sink'))
+    p.chmod(0o755); p.rename(Path(d, 'pw-dump'))
+
 class Understand(unittest.TestCase):
     def setUp(self): self.h = f.Handsfree(f.arguments(['--dry']))
     def test_wake_word(self):
@@ -74,6 +79,9 @@ class Target(unittest.TestCase):
         for text in ('OM-Agent, wie ist der Status?', 'O.M. Agent wie ist der Status?', 'Ohm-Agent. Wie ist der Status?'):
             self.assertEqual(self.go(['--follow', '--name', 'OM-Agent|Ohm Agent=0x1'], text, self.W, '0x3', {1}), [('focus', '0x1'), ('0x1', 'CTRL SHIFT', 'V'), ('0x1', '', 'Return'), ('focus', '0x3'), 'Sent (agent)'], text)
         self.assertEqual(f.Handsfree(f.arguments(['--name', 'OM-Agent=0x1'])).addressed('Der OM-Agent ist gut'), (None, 'Der OM-Agent ist gut'))
+    def test_by_title(self):
+        self.assertEqual(self.go(['--follow', '--name', 'OM-Agent=AGENT'], 'OM-Agent, los', self.W, '0x1', {1})[0], ('0x1', 'CTRL SHIFT', 'V'))
+        self.assertEqual(self.go(['--follow', '--name', 'OM-Agent=closed'], 'OM-Agent, los', self.W, '0x1', {1}), ['Window not found'])
     def test_one_window_as_before(self):
         self.assertEqual(self.go(['--window', '0x2'], 'Los', self.W, '0x3'), [('focus', '0x2'), ('0x2', 'CTRL SHIFT', 'V'), ('0x2', '', 'Return'), ('focus', '0x3'), 'Sent'])
 
@@ -83,6 +91,7 @@ class Mute(unittest.TestCase):
     def toggled(self, sound):
         with tempfile.TemporaryDirectory() as d:                    # a pw-record that counts its starts and gives quiet noise
             Path(d, 'pw-record').write_text(f'#!/bin/sh\necho $$ >> {d}/pids\n{sound}\n'); Path(d, 'pw-record').chmod(0o755); Path(d, 'm').touch()
+            fake_dump(d, True)
             env = {**os.environ, 'PATH': f'{d}:' + os.environ['PATH']}
             p = subprocess.Popen([sys.executable, SCRIPT, '--dry', '--no-wave', '--ui', 'en', '--model', f'{d}/m', '--whisper', 'true'], env=env, stdout=subprocess.PIPE, text=True)
             pids = lambda: [int(x) for x in Path(d, 'pids').read_text().split()]
@@ -93,6 +102,21 @@ class Mute(unittest.TestCase):
                 os.kill(p.pid, signal.SIGUSR1); self.assertIn('Listening', p.stdout.readline()); time.sleep(0.4); self.assertEqual(len(pids()), 2)
             finally: p.terminate(); p.wait(5); p.stdout.close()
             self.assertFalse(Path(f'/proc/{pids()[1]}').exists())
+
+class NoMicrophone(unittest.TestCase):
+    def test_says_so_and_goes_on_when_it_is_there(self):
+        for ending in ('exit 1', 'exec sleep 30', 'exec cat /dev/zero'):      # what a recorder does when the microphone goes away
+            with self.subTest(ending), tempfile.TemporaryDirectory() as d:
+                Path(d, 'pw-record').write_text(f'#!/bin/sh\nhead -c 96000 /dev/urandom\nwhile [ ! -e {d}/gone ]; do head -c 9600 /dev/urandom; sleep 0.1; done\n{ending}\n')
+                Path(d, 'pw-record').chmod(0o755); Path(d, 'm').touch(); fake_dump(d, False)
+                p = subprocess.Popen([sys.executable, SCRIPT, '--dry', '--no-wave', '--ui', 'en', '--model', f'{d}/m', '--whisper', 'true'],
+                                     env={**os.environ, 'PATH': f'{d}:' + os.environ['PATH']}, stdout=subprocess.PIPE, text=True)
+                try:
+                    self.assertIn('Listening', p.stdout.readline()); self.assertIn('No microphone', p.stdout.readline())
+                    fake_dump(d, True); self.assertIn('Listening', p.stdout.readline())
+                    fake_dump(d, False); Path(d, 'gone').touch(); self.assertIn('No microphone', p.stdout.readline())
+                    self.assertIsNone(p.poll())
+                finally: p.terminate(); p.wait(9); p.stdout.close()
 
 class Languages(unittest.TestCase):
     def ask(self, lang, heard, times=1):

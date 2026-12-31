@@ -64,7 +64,7 @@ handsfree --dry                   # only print what would be sent, good for a fi
 | `--no-return` | paste only |
 | `--follow` | send to the active window, see below |
 | `--return-in claude` | with `--follow`: the programs that get Return |
-| `--name "Anna=0x..."` | "Computer, Anna, ..." goes to this window from anywhere |
+| `--name "Anna=0x..."` | "Computer, Anna, ..." goes to this window from anywhere; instead of the address a part of its title works too |
 | `--toggle` | mute or unmute the handsfree that is running, then exit |
 | `--no-wave` | no display at the top right |
 | `--device 1` | which graphics card whisper.cpp uses |
@@ -114,6 +114,32 @@ A closed microphone cannot hear "unmute". Click the sign, or bind a key to `hand
 ```lua
 o.bind("SUPER + H", "Mute or unmute hands-free", os.getenv("HOME") .. "/.local/bin/handsfree --toggle")
 ```
+
+## No microphone
+
+If there is no microphone, or it goes away, a note at the top right tells you to switch it on, connect it or plug it in. After 15 seconds it shrinks to a small sign. The program looks again every few seconds and goes on by itself as soon as the microphone is there. It cannot notice one that is connected but muted at the device.
+
+## Start at login
+
+As a user service, `~/.config/systemd/user/handsfree.service`:
+
+```ini
+[Unit]
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/handsfree --follow
+# otherwise the sentences you send are kept in the system log
+StandardOutput=null
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+Then `systemctl --user enable --now handsfree`. The `HANDSFREE_...` variables must be known to the session, on Omarchy in `~/.config/uwsm/env.d/`. After "Computer, microphone off" it stays off until the next login or `systemctl --user start handsfree`.
 
 ## The wave
 
